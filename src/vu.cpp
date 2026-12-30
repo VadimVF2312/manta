@@ -10,9 +10,11 @@
 //
 // Execution model: synchronous. A program started through VCALLMS / CTC2 /
 // VIF MSCAL runs until its E-bit delay slot (or a D/T break), with a cycle
-// guard against runaway code. Pipeline hazards / stalls are not modelled:
-// results are visible to the next instruction, and DIV/SQRT/EFU results are
-// written to Q/P immediately. Special registers (flags, Q, P, R, I) are
+// guard against runaway code. The pipeline is modelled as far as programs can
+// observe it: both halves of a pair read their registers before either writes,
+// FMAC flags appear four cycles late, Q and P change only when FDIV/EFU finish,
+// and reading a pending VF/VI register stalls. XGKICK transfers its packet at
+// once. Special registers (flags, Q, P, R, I) are
 // stored in the Vu struct directly, shared with the COP2 macro-mode code.
 //
 // Memory layout:
@@ -173,6 +175,39 @@ private:
     // current instruction and decoded fields
     u32 lo = 0, hi = 0;
     u32 cur = 0;
+
+    // Pipeline state of the current run; everything has settled when a program ends.
+    struct Flags { u64 ready; u32 mac, status, clip; };
+    struct Unit { u64 ready = 0; u32 value = 0, status = 0; bool busy = false; };
+    u64 now = 0;
+    u64 vf_ready[32][4]{};
+    u64 vi_ready[16]{};
+    Flags queue[8]{};           // results on their way to the visible flags, oldest first
+    u32 queued = 0;
+    u32 vis_mac = 0, vis_status = 0, vis_clip = 0;
+    Unit fdiv, efu;
+    u32 old_vi_reg = 0, old_vi = 0;   // integer register changed by the previous instruction
+    u64 old_vi_cycle = 0;
+
+    void commit();
+    void settle();
+    void stall_vf(u32 reg, u32 mask) {
+        if (!reg) return;
+        for (int k = 0; k < 4; k++)
+            if (mask & (8u >> k)) now = std::max(now, vf_ready[reg][k]);
+    }
+    void stall_vi(u32 reg) { now = std::max(now, vi_ready[reg & 15]); }
+    void pend_vf(u32 reg, u32 mask) {
+        for (int k = 0; k < 4; k++)
+            if (mask & (8u >> k)) vf_ready[reg][k] = now + 4;
+    }
+    void stall_sources(bool lower);
+    void exec_pair(bool lower);
+    // Integer operand of a conditional branch: a change made by the instruction right before
+    // the branch is not visible to it yet.
+    s16 branch_vi(u32 reg) const {
+        return (s16)(reg && reg == old_vi_reg && old_vi_cycle + 1 == now ? old_vi : v.vi[reg]);
+    }
 
     void exec_upper();
     void exec_lower();
@@ -667,21 +702,21 @@ void VuMicro::exec_lower() {
         }
         // ---- flag transfer / logic
         case 0x10:  // FCEQ
-            v.vi[1] = (((v.clip & 0xFFFFFFu) == (lo & 0xFFFFFFu)) ? 1 : 0);
+            v.vi[1] = (((vis_clip & 0xFFFFFFu) == (lo & 0xFFFFFFu)) ? 1 : 0);
             return;
         case 0x11:  // FCSET
             v.clip = lo & 0xFFFFFFu;
             return;
         case 0x12:  // FCAND
-            v.vi[1] = ((((v.clip & 0xFFFFFFu) & (lo & 0xFFFFFFu)) != 0) ? 1 : 0);
+            v.vi[1] = ((((vis_clip & 0xFFFFFFu) & (lo & 0xFFFFFFu)) != 0) ? 1 : 0);
             return;
         case 0x13:  // FCOR
-            v.vi[1] = (((((v.clip & 0xFFFFFFu) | (lo & 0xFFFFFFu)) & 0xFFFFFFu) == 0xFFFFFFu) ? 1 : 0);
+            v.vi[1] = (((((vis_clip & 0xFFFFFFu) | (lo & 0xFFFFFFu)) & 0xFFFFFFu) == 0xFFFFFFu) ? 1 : 0);
             return;
         case 0x14: {  // FSEQ
             if (!it) return;
             u32 imm12 = (((lo >> 21) & 1u) << 11) | (lo & 0x7FFu);
-            v.vi[it] = (((v.status & 0xFFFu) == imm12) ? 1 : 0);
+            v.vi[it] = (((vis_status & 0xFFFu) == imm12) ? 1 : 0);
             return;
         }
         case 0x15: {  // FSSET
@@ -692,30 +727,30 @@ void VuMicro::exec_lower() {
         case 0x16: {  // FSAND
             if (!it) return;
             u32 imm12 = (((lo >> 21) & 1u) << 11) | (lo & 0x7FFu);
-            v.vi[it] = (u16)((v.status & 0xFFFu) & imm12);
+            v.vi[it] = (u16)((vis_status & 0xFFFu) & imm12);
             return;
         }
         case 0x17: {  // FSOR
             if (!it) return;
             u32 imm12 = (((lo >> 21) & 1u) << 11) | (lo & 0x7FFu);
-            v.vi[it] = (u16)((v.status & 0xFFFu) | imm12);
+            v.vi[it] = (u16)((vis_status & 0xFFFu) | imm12);
             return;
         }
         case 0x18:  // FMEQ
             if (!it) return;
-            v.vi[it] = (((v.mac & 0xFFFFu) == (u32)v.vi[is]) ? 1 : 0);
+            v.vi[it] = (((vis_mac & 0xFFFFu) == (u32)v.vi[is]) ? 1 : 0);
             return;
         case 0x1A:  // FMAND
             if (!it) return;
-            v.vi[it] = (u16)((u32)v.vi[is] & (v.mac & 0xFFFFu));
+            v.vi[it] = (u16)((u32)v.vi[is] & (vis_mac & 0xFFFFu));
             return;
         case 0x1B:  // FMOR
             if (!it) return;
-            v.vi[it] = (u16)((v.mac & 0xFFFFu) | (u32)v.vi[is]);
+            v.vi[it] = (u16)((vis_mac & 0xFFFFu) | (u32)v.vi[is]);
             return;
         case 0x1C:  // FCGET
             if (!it) return;
-            v.vi[it] = (u16)(v.clip & 0xFFFu);
+            v.vi[it] = (u16)(vis_clip & 0xFFFu);
             return;
 
         // ---- branches
@@ -734,22 +769,22 @@ void VuMicro::exec_lower() {
             set_branch((u32)v.vi[is] & progmask);
             return;
         case 0x28:  // IBEQ
-            if ((s16)v.vi[it] == (s16)v.vi[is]) set_branch(branch_addr(imm11_of(lo)));
+            if (branch_vi(it) == branch_vi(is)) set_branch(branch_addr(imm11_of(lo)));
             return;
         case 0x29:  // IBNE
-            if ((s16)v.vi[it] != (s16)v.vi[is]) set_branch(branch_addr(imm11_of(lo)));
+            if (branch_vi(it) != branch_vi(is)) set_branch(branch_addr(imm11_of(lo)));
             return;
         case 0x2C:  // IBLTZ
-            if ((s16)v.vi[is] < 0) set_branch(branch_addr(imm11_of(lo)));
+            if (branch_vi(is) < 0) set_branch(branch_addr(imm11_of(lo)));
             return;
         case 0x2D:  // IBGTZ
-            if ((s16)v.vi[is] > 0) set_branch(branch_addr(imm11_of(lo)));
+            if (branch_vi(is) > 0) set_branch(branch_addr(imm11_of(lo)));
             return;
         case 0x2E:  // IBLEZ
-            if ((s16)v.vi[is] <= 0) set_branch(branch_addr(imm11_of(lo)));
+            if (branch_vi(is) <= 0) set_branch(branch_addr(imm11_of(lo)));
             return;
         case 0x2F:  // IBGEZ
-            if ((s16)v.vi[is] >= 0) set_branch(branch_addr(imm11_of(lo)));
+            if (branch_vi(is) >= 0) set_branch(branch_addr(imm11_of(lo)));
             return;
 
         case 0x40: {  // LowerOP
@@ -961,6 +996,190 @@ void VuMicro::exec_lower() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pipeline
+// ---------------------------------------------------------------------------
+
+// Make every result that is ready by `now` visible.
+void VuMicro::commit() {
+    u32 done = 0;
+    while (done < queued && queue[done].ready <= now) {
+        vis_mac = queue[done].mac;
+        vis_status = queue[done].status;
+        vis_clip = queue[done].clip;
+        done++;
+    }
+    if (done) {
+        queued -= done;
+        for (u32 i = 0; i < queued; i++) queue[i] = queue[i + done];
+    }
+    if (fdiv.busy && fdiv.ready <= now) {
+        fdiv.busy = false;
+        v.q = fdiv.value;
+        // I/D and their sticky copies join the status flags that are already on their way.
+        auto merge = [&](u32& st) { st = (st & ~0x30u) | fdiv.status | (fdiv.status << 6); };
+        merge(v.status);
+        merge(vis_status);
+        for (u32 i = 0; i < queued; i++) merge(queue[i].status);
+    }
+    if (efu.busy && efu.ready <= now) {
+        efu.busy = false;
+        v.p = efu.value;
+    }
+}
+
+void VuMicro::settle() {
+    now += 64;  // longer than any latency
+    commit();
+}
+
+// Wait for the registers that the instruction pair reads.
+void VuMicro::stall_sources(bool lower) {
+    {
+        const u32 fs = (hi >> 11) & 31, ft = (hi >> 16) & 31, op = hi & 0x3Fu;
+        const u32 mask = (hi >> 21) & 15u, sub = (hi >> 6) & 31, bank = hi & 3u;
+        if (op < 0x1C) {
+            stall_vf(fs, mask);
+            stall_vf(ft, 8u >> (op & 3u));
+        } else if (op < 0x28) {
+            stall_vf(fs, mask);
+        } else if (op < 0x30) {
+            const u32 m = op == 0x2E ? 0xEu : mask;
+            stall_vf(fs, m);
+            stall_vf(ft, m);
+        } else if (op >= 0x3C && sub < 12 && !(bank == 3 && sub >= 10)) {
+            if (bank == 3 && sub == 7) {  // CLIP
+                stall_vf(fs, 0xEu);
+                stall_vf(ft, 1u);
+            } else {
+                const u32 m = bank == 2 && sub == 11 ? 0xEu : mask;
+                stall_vf(fs, m);
+                if (sub < 4 || sub == 6) stall_vf(ft, 8u >> bank);
+                else if (sub >= 10) stall_vf(ft, m);
+            }
+        }
+    }
+    if (!lower) return;
+    const u32 fs = (lo >> 11) & 31, ft = (lo >> 16) & 31, mask = (lo >> 21) & 15u;
+    const u32 fsf = 8u >> ((lo >> 21) & 3u), ftf = 8u >> ((lo >> 23) & 3u);
+    const u32 op = lo >> 25, sub = lo & 0x3Fu, t3 = (lo >> 6) & 31;
+    if (op == 0x01) {  // SQ
+        stall_vf(fs, mask);
+        stall_vi(ft);
+        return;
+    }
+    if (op != 0x40) {
+        if (op == 0x05 || op == 0x28 || op == 0x29) stall_vi(ft);
+        if (op < 0x10 || op == 0x18 || op == 0x1A || op == 0x1B || op >= 0x24) stall_vi(fs);
+        return;
+    }
+    if (sub < 0x3C) {
+        stall_vi(fs);
+        if (sub != 0x32) stall_vi(ft);
+        return;
+    }
+    switch (((sub & 3u) << 5) | t3) {
+        case 12: stall_vf(fs, mask); break;                                   // MOVE
+        case 14: case 64 + 14: stall_vf(fs, fsf); stall_vf(ft, ftf); break;   // DIV, RSQRT
+        case 15: case 30: case 31: case 32 + 30: case 32 + 31:                // MTIR, ESQRT, ESIN, ERSQRT, EATAN
+        case 64 + 16: case 64 + 30: case 64 + 31: case 96 + 16:               // RINIT, ERCPR, EEXP, RXOR
+            stall_vf(fs, fsf); break;
+        case 28: case 29: case 32 + 28: case 32 + 29: case 64 + 28: case 96 + 28:
+            stall_vf(fs, 0xEu); break;                                        // three-component EFU
+        case 64 + 29: stall_vf(fs, 0xFu); break;                              // ESUM
+        case 32 + 12: stall_vf(fs, ((mask >> 1) | (mask << 3)) & 15u); break; // MR32
+        case 32 + 13: case 96 + 13: stall_vf(fs, mask); stall_vi(ft); break;  // SQI, SQD
+        case 32 + 14: stall_vf(ft, ftf); break;                               // SQRT
+        case 96 + 15: stall_vi(fs); stall_vi(ft); break;                      // ISWR
+        case 13: case 27: case 32 + 15: case 64 + 13: case 64 + 15: stall_vi(fs); break;
+        default: break;
+    }
+}
+
+void VuMicro::exec_pair(bool lower) {
+    now++;
+    stall_sources(lower);
+
+    // FDIV and EFU operations: cycles until the result is visible.
+    u32 fdiv_time = 0, efu_time = 0;
+    if (lower && (lo >> 25) == 0x40 && (lo & 0x3Fu) >= 0x3C) {
+        static const u8 kEfu[4][4] = {{11, 54, 12, 29}, {18, 54, 18, 54}, {18, 12, 12, 44}, {24, 0, 0, 0}};
+        const u32 bank = lo & 3u, t3 = (lo >> 6) & 31;
+        if (t3 == 14 && bank < 3) fdiv_time = bank == 2 ? 13 : 7;
+        if (t3 >= 28) efu_time = kEfu[bank][t3 - 28];
+        const bool waitq = bank == 3 && t3 == 14, waitp = bank == 3 && t3 == 30;
+        if ((fdiv_time || waitq) && fdiv.busy) now = std::max(now, fdiv.ready);
+        if ((efu_time || waitp) && efu.busy) now = std::max(now, efu.ready);
+    }
+    commit();
+
+    // Upper half. Its destination keeps the old value while the lower half runs.
+    const u32 op = hi & 0x3Fu, sub = (hi >> 6) & 31, bank = hi & 3u;
+    const bool unary_op = op >= 0x3C && (sub == 4 || sub == 5 || (sub == 7 && bank == 1));
+    const u32 dst = op < 0x30 ? sub : unary_op ? (hi >> 16) & 31 : 0;
+    const u32 dst_mask = op == 0x2E ? 0xEu : (hi >> 21) & 15u;
+    const u32 mac = v.mac, status = v.status, clip = v.clip;
+    u32 before[4], after[4];
+    if (dst) memcpy(before, v.vf[dst], sizeof(before));
+    exec_upper();
+    if (dst && lower) {
+        memcpy(after, v.vf[dst], sizeof(after));
+        memcpy(v.vf[dst], before, sizeof(before));
+    }
+
+    if (lower) {
+        u16 vi[16];
+        memcpy(vi, v.vi, sizeof(vi));
+        const u32 q = v.q, p = v.p, st = v.status;
+        exec_lower();
+        v.vi[0] = 0;
+        if (fdiv_time) {
+            fdiv.busy = true;
+            fdiv.ready = now + fdiv_time;
+            fdiv.value = v.q;
+            fdiv.status = v.status & 0x30u;
+            v.q = q;
+            v.status = st;
+        }
+        if (efu_time) {
+            efu.busy = true;
+            efu.ready = now + efu_time;
+            efu.value = v.p;
+            v.p = p;
+        }
+        const u32 lop = lo >> 25, t3 = (lo >> 6) & 31, ft = (lo >> 16) & 31;
+        const bool t3_op = lop == 0x40 && (lo & 0x3Fu) >= 0x3C;
+        const u32 lbank = lo & 3u;
+        const bool ilw = lop == 0x04 || (t3_op && lbank == 2 && t3 == 15);
+        if (ilw) {
+            vi_ready[ft & 15] = now + 4;
+        } else {
+            for (u32 i = 1; i < 16; i++)
+                if (vi[i] != v.vi[i]) {
+                    old_vi_reg = i;
+                    old_vi = vi[i];
+                    old_vi_cycle = now;
+                }
+        }
+        const bool writes_vf = lop == 0x00 || (t3_op && ((t3 == 12 && lbank < 2) || (t3 == 13 && !(lbank & 1u)) ||
+                               (t3 == 15 && lbank == 1) || (t3 == 16 && lbank < 2) || (t3 == 25 && lbank == 0)));
+        if (writes_vf && ft) pend_vf(ft, (lo >> 21) & 15u);
+    }
+    if (dst) {
+        if (lower)
+            for (int k = 0; k < 4; k++)
+                if (dst_mask & (8u >> k)) v.vf[dst][k] = after[k];
+        pend_vf(dst, dst_mask);
+    }
+    if (v.mac != mac || v.status != status || v.clip != clip) {
+        if (queued == 8) {  // cannot happen: one entry per cycle, four cycles of latency
+            for (u32 i = 1; i < queued; i++) queue[i - 1] = queue[i];
+            queued--;
+        }
+        queue[queued++] = {now + 4, v.mac, v.status, v.clip};
+    }
+}
+
 bool VuMicro::run(u32 start_pc, u32 max_cycles) {
     // VF0/VI0 are hardwired.
     v.vf[0][0] = v.vf[0][1] = v.vf[0][2] = 0;
@@ -980,6 +1199,10 @@ bool VuMicro::run(u32 start_pc, u32 max_cycles) {
     if (unit == 0) v0.vpu_stat = (v0.vpu_stat & ~0xFFu) | run_bit;
     else v0.vpu_stat = (v0.vpu_stat & ~0xFF00u) | run_bit;
     v.running = 1;
+
+    vis_mac = v.mac;
+    vis_status = v.status;
+    vis_clip = v.clip;
 
     const u64 limit = max_cycles ? (u64)max_cycles : 2000000ull;
     u64 executed = 0;
@@ -1012,13 +1235,8 @@ bool VuMicro::run(u32 start_pc, u32 max_cycles) {
             }
         }
 
-        if (hi & 0x80000000u) {             // I-bit: load I, skip lower op
-            exec_upper();
-            v.i = lo;
-        } else {
-            exec_upper();
-            exec_lower();
-        }
+        exec_pair(!(hi & 0x80000000u));
+        if (hi & 0x80000000u) v.i = lo;     // I-bit: the lower word is a constant for I
         v.cycle++;
         executed++;
 
@@ -1046,6 +1264,7 @@ bool VuMicro::run(u32 start_pc, u32 max_cycles) {
         }
     }
 
+    settle();
     if (stopped) {
         // A branch in the E-bit delay slot takes effect as execution stops.
         if (v.branch) {
