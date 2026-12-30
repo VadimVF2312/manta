@@ -1,0 +1,24 @@
+# PC build output
+build_pc/
+
+# Switch build output
+switch/build/
+switch/*.nro
+switch/*.elf
+switch/*.nacp
+switch/*.map
+
+# Logs, screenshots, dumps and test artifacts
+*.log
+tests/research/
+tests/__pycache__/
+tests/*.exe
+tests/*.ppm
+tests/*.png
+tests/*.bin
+tests/*.txt
+tests/*.err
+
+# Editors
+.vs/
+.vscode/

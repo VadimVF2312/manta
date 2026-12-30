@@ -1,0 +1,663 @@
+// Manta Switch frontend: a libnx homebrew NRO (manta.nro).
+//
+// Menu: scans sdmc:/manta/games/ for .elf files, .iso/.img/.bin disc images
+// (ISO9660/UDF, plain or raw 2352-byte sectors) and extracted disc folders
+// (containing SYSTEM.CNF), and runs the selected program.
+// While a program runs, the GS output is scaled into a 1280x720 framebuffer.
+// The EE core is statically recompiled to AArch64 at run time by src/ee/translate.cpp;
+// the JIT code buffer is allocated through libnx's JIT API (jitCreate).
+#include <switch.h>
+
+#include <dirent.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cstdarg>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "../src/system.h"
+#include "../src/loader/elf.h"
+#include "../src/loader/iso.h"
+#include "../src/ee/cpu.h"
+#include "../src/version.h"
+#include "font8x8.h"
+
+// ---------------------------------------------------------------------------------------------
+// JIT platform hooks (see src/system.h)
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+Jit g_jit;
+bool g_jit_ok = false;
+u32 g_pending_off = 0, g_pending_end = 0;
+
+}  // namespace
+
+extern "C" bool manta_jit_alloc(u32 size, u8** rw, u8** rx) {
+    if (g_jit_ok) return false;
+    if (R_FAILED(jitCreate(&g_jit, size))) return false;
+    g_jit_ok = true;
+    g_pending_off = g_pending_end = 0;
+    *rw = (u8*)jitGetRwAddr(&g_jit);
+    *rx = (u8*)jitGetRxAddr(&g_jit);
+    return *rw && *rx;
+}
+
+extern "C" void manta_jit_publish(u32 offset, u32 size) {
+    if (!g_jit_ok || !size) return;
+    u8* rw = (u8*)jitGetRwAddr(&g_jit);
+    u8* rx = (u8*)jitGetRxAddr(&g_jit);
+    armDCacheFlush(rw + offset, size);
+    if (g_jit.type == JitType_CodeMemory) {
+        // RW and RX are separate mappings that stay valid at the same time.
+        armICacheInvalidate(rx + offset, size);
+    } else {
+        // JitType_SetProcessMemoryPermission: the RX alias is only mapped while
+        // the buffer is in the executable state; remember what to invalidate.
+        if (g_pending_end == g_pending_off) {
+            g_pending_off = offset;
+            g_pending_end = offset + size;
+        } else {
+            g_pending_off = std::min(g_pending_off, offset);
+            g_pending_end = std::max(g_pending_end, offset + size);
+        }
+    }
+}
+
+extern "C" void manta_jit_writable(bool writable) {
+    if (!g_jit_ok) return;
+    if (g_jit.type != JitType_SetProcessMemoryPermission) return;
+    if (writable) {
+        jitTransitionToWritable(&g_jit);
+    } else {
+        if (R_SUCCEEDED(jitTransitionToExecutable(&g_jit)) && g_pending_end > g_pending_off) {
+            u8* rx = (u8*)jitGetRxAddr(&g_jit);
+            armICacheInvalidate(rx + g_pending_off, g_pending_end - g_pending_off);
+        }
+        g_pending_off = g_pending_end = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Framebuffer / UI drawing
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+constexpr int kFbW = 1280;
+constexpr int kFbH = 720;
+constexpr int kListX = 48;
+constexpr int kListW = kFbW - 96;
+constexpr int kListY = 176;
+constexpr int kRowH = 42;
+constexpr int kVisibleRows = 10;
+
+Framebuffer g_fb;
+
+inline u32 rgba(u32 r, u32 g, u32 b, u32 a = 0xFF) {
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+const u32 kColBg = rgba(14, 16, 26);
+const u32 kColText = rgba(230, 234, 242);
+const u32 kColDim = rgba(150, 158, 176);
+const u32 kColAccent = rgba(90, 200, 255);
+const u32 kColAccentDim = rgba(40, 80, 120);
+const u32 kColSelected = rgba(40, 92, 150);
+const u32 kColGreen = rgba(110, 220, 140);
+const u32 kColWarn = rgba(255, 190, 80);
+const u32 kColErr = rgba(255, 110, 110);
+
+void fill_rect(u32* px, u32 stride, int x, int y, int w, int h, u32 color) {
+    int x0 = std::max(0, x), x1 = std::min(kFbW, x + w);
+    int y0 = std::max(0, y), y1 = std::min(kFbH, y + h);
+    if (x1 <= x0) return;
+    for (int yy = y0; yy < y1; yy++) {
+        std::fill(px + (size_t)yy * stride + x0, px + (size_t)yy * stride + x1, color);
+    }
+}
+
+int text_width(const std::string& s, int scale) {
+    return (int)s.size() * 8 * scale;
+}
+
+void draw_text(u32* px, u32 stride, int x, int y, const std::string& s, u32 color, int scale = 1) {
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 32 || c > 126) c = '?';
+        int gx = x + (int)i * 8 * scale;
+        for (int row = 0; row < 8; row++) {
+            unsigned char bits = kFont8x8[c][row];
+            if (!bits) continue;
+            for (int col = 0; col < 8; col++) {
+                if (!(bits & (1u << col))) continue;
+                int xx = gx + col * scale;
+                int yy = y + row * scale;
+                if (xx < 0 || yy < 0 || xx + scale > kFbW || yy + scale > kFbH) continue;
+                for (int sy = 0; sy < scale; sy++) {
+                    u32* dst = px + (size_t)(yy + sy) * stride + xx;
+                    for (int sx = 0; sx < scale; sx++) dst[sx] = color;
+                }
+            }
+        }
+    }
+}
+
+void draw_text_centered(u32* px, u32 stride, int y, const std::string& s, u32 color, int scale = 1) {
+    int x = (kFbW - text_width(s, scale)) / 2;
+    draw_text(px, stride, x, y, s, color, scale);
+}
+
+std::string fit_text(const std::string& s, size_t max_chars) {
+    if (s.size() <= max_chars) return s;
+    if (max_chars <= 3) return s.substr(0, max_chars);
+    return s.substr(0, max_chars - 3) + "...";
+}
+
+void draw_text_right(u32* px, u32 stride, int right_x, int y, const std::string& s, u32 color, int scale = 1) {
+    draw_text(px, stride, right_x - text_width(s, scale), y, s, color, scale);
+}
+
+std::string strf(const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    return std::string(buf);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Game list / file loading
+// ---------------------------------------------------------------------------------------------
+enum class GameKind { kElf, kIso, kDir };
+
+struct GameEntry {
+    std::string name;   // display name
+    std::string path;   // "sdmc:/manta/games/..."
+    GameKind kind;
+};
+
+bool read_file(const std::string& path, std::vector<u8>& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    f.seekg(0, std::ios::end);
+    std::streamoff n = f.tellg();
+    if (n < 0) return false;
+    f.seekg(0, std::ios::beg);
+    out.resize((size_t)n);
+    if (n && !f.read((char*)out.data(), n)) return false;
+    return true;
+}
+
+std::string upper(std::string s) {
+    for (auto& c : s) c = (char)std::toupper((unsigned char)c);
+    return s;
+}
+
+bool ends_with_ci(const std::string& s, const char* ext) {
+    size_t n = std::strlen(ext);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (std::toupper((unsigned char)s[s.size() - n + i]) != std::toupper((unsigned char)ext[i]))
+            return false;
+    }
+    return true;
+}
+
+std::string trim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+    return s.substr(a, b - a);
+}
+
+// Directory-backed "disc" (extracted ISO) on the SD card.
+struct DirDisc {
+    std::string root;
+    bool read(const std::string& rel, std::vector<u8>& out) const {
+        std::string p = rel;
+        for (auto& c : p) if (c == '\\') c = '/';
+        size_t colon = p.find(':');
+        if (colon != std::string::npos && colon < 16) p = p.substr(colon + 1);
+        while (!p.empty() && p.front() == '/') p.erase(p.begin());
+        size_t semi = p.find(';');
+        if (semi != std::string::npos) p.resize(semi);
+        if (read_file(root + "/" + p, out)) return true;
+        if (read_file(root + "/" + upper(p), out)) return true;
+        std::string lo = p;
+        for (auto& c : lo) c = (char)std::tolower((unsigned char)c);
+        return read_file(root + "/" + lo, out);
+    }
+    std::string boot_path() const {
+        std::vector<u8> cnf;
+        if (!read("SYSTEM.CNF", cnf)) return {};
+        std::string text((const char*)cnf.data(), cnf.size());
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t nl = text.find('\n', pos);
+            std::string line = trim(text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos));
+            pos = (nl == std::string::npos) ? text.size() : nl + 1;
+            size_t eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            std::string key = upper(trim(line.substr(0, eq)));
+            if (key == "BOOT2" || key == "BOOT") {
+                std::string val = trim(line.substr(eq + 1));
+                for (auto& c : val) if (c == '\\') c = '/';
+                size_t colon = val.find(':');
+                if (colon != std::string::npos && colon < 16) val = val.substr(colon + 1);
+                while (!val.empty() && val.front() == '/') val.erase(val.begin());
+                size_t semi = val.find(';');
+                if (semi != std::string::npos) val.resize(semi);
+                return val;
+            }
+        }
+        return {};
+    }
+};
+
+bool sd_available() {
+    DIR* d = opendir("sdmc:/");
+    if (!d) return false;
+    closedir(d);
+    return true;
+}
+
+void scan_games(std::vector<GameEntry>& out) {
+    out.clear();
+    DIR* d = opendir("sdmc:/manta/games");
+    if (!d) return;
+    while (struct dirent* e = readdir(d)) {
+        std::string n = e->d_name;
+        if (n.empty() || n == "." || n == "..") continue;
+        std::string p = "sdmc:/manta/games/" + n;
+        struct stat st;
+        if (stat(p.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            struct stat cs;
+            std::string cnf = p + "/SYSTEM.CNF";
+            if (stat(cnf.c_str(), &cs) == 0 && S_ISREG(cs.st_mode)) {
+                out.push_back({n + "/", p, GameKind::kDir});
+            }
+        } else if (ends_with_ci(n, ".elf")) {
+            out.push_back({n, p, GameKind::kElf});
+        } else if (ends_with_ci(n, ".iso") || ends_with_ci(n, ".img") || ends_with_ci(n, ".bin")) {
+            out.push_back({n, p, GameKind::kIso});
+        }
+    }
+    closedir(d);
+    std::sort(out.begin(), out.end(), [](const GameEntry& a, const GameEntry& b) {
+        return upper(a.name) < upper(b.name);
+    });
+}
+
+void write_guest_argv(System& sys, const std::vector<std::string>& args, u32 ptr_table, u32 str_area) {
+    u32 sp = str_area;
+    for (size_t i = 0; i < args.size() && i < 16; i++) {
+        sys.bus.write32(ptr_table + (u32)i * 4, sp);
+        for (size_t k = 0; k <= args[i].size(); k++) {
+            sys.bus.write8(sp + (u32)k, k < args[i].size() ? (u8)args[i][k] : 0);
+        }
+        sp += (u32)args[i].size() + 1;
+        sp = (sp + 3) & ~3u;
+        if (sp > str_area + 0x7000) break;
+    }
+}
+
+void save_log(const System& sys) {
+    std::ofstream f("sdmc:/manta/manta.log", std::ios::binary | std::ios::trunc);
+    if (!f) return;
+    f.write(sys.log.data(), (std::streamsize)sys.log.size());
+    if (sys.log.empty() || sys.log.back() != '\n') f.put('\n');
+}
+
+std::string last_log_line(const std::string& log) {
+    size_t end = log.size();
+    while (end > 0 && (log[end - 1] == '\n' || log[end - 1] == '\r' || log[end - 1] == ' ')) end--;
+    if (end == 0) return {};
+    size_t start = log.rfind('\n', end - 1);
+    start = (start == std::string::npos) ? 0 : start + 1;
+    return log.substr(start, end - start);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Presentation and applet / pacing helpers
+// ---------------------------------------------------------------------------------------------
+u64 g_next_frame_tick = 0;
+
+bool applet_check() {
+    static u64 next_check = 0;
+    u64 now = svcGetSystemTick();
+    if (now < next_check) return true;
+    next_check = now + 19200000ULL / 60ULL;
+    return appletMainLoop();
+}
+
+void pace_frame() {
+    const u64 frame_ticks = 19200000ULL / 60ULL;
+    u64 now = svcGetSystemTick();
+    if (g_next_frame_tick == 0 || now > g_next_frame_tick + frame_ticks * 3ULL) g_next_frame_tick = now;
+    if (now < g_next_frame_tick) {
+        u64 ns = (g_next_frame_tick - now) * 1000ULL / 19200ULL;
+        if (ns > 0) svcSleepThread((s64)ns);
+    }
+    g_next_frame_tick += frame_ticks;
+}
+
+void present_frame(System& sys) {
+    u32 stride_bytes = 0;
+    u32* fb = (u32*)framebufferBegin(&g_fb, &stride_bytes);
+    if (!fb) return;
+    u32 stride = stride_bytes / 4;
+    std::fill(fb, fb + (size_t)stride * kFbH, rgba(0, 0, 0));
+
+    const int ow = sys.gs.out_w, oh = sys.gs.out_h;
+    if (ow > 0 && oh > 0 && sys.gs.out.size() >= (size_t)ow * oh) {
+        int dw = kFbW;
+        int dh = (int)((s64)kFbW * oh / ow);
+        if (dh > kFbH) {
+            dh = kFbH;
+            dw = (int)((s64)kFbH * ow / oh);
+        }
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+        if (dw > kFbW) dw = kFbW;
+        if (dh > kFbH) dh = kFbH;
+        const int ox = (kFbW - dw) / 2, oy = (kFbH - dh) / 2;
+
+        static u16 xmap[kFbW];
+        for (int x = 0; x < dw; x++) xmap[x] = (u16)((s64)x * ow / dw);
+        for (int y = 0; y < dh; y++) {
+            int sy = (int)((s64)y * oh / dh);
+            const u32* src = sys.gs.out.data() + (size_t)sy * ow;
+            u32* dst = fb + (size_t)(oy + y) * stride + ox;
+            for (int x = 0; x < dw; x++) {
+                // gs.out is 0x00RRGGBB; the Switch framebuffer is RGBA_8888 (R in byte 0).
+                u32 c = src[xmap[x]];
+                dst[x] = ((c >> 16) & 0xFFu) | (c & 0xFF00u) | ((c & 0xFFu) << 16) | 0xFF000000u;
+            }
+        }
+    }
+    framebufferEnd(&g_fb);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running a guest program
+// ---------------------------------------------------------------------------------------------
+void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb, std::string& status_out) {
+    auto sys_holder = std::make_unique<System>();
+    System& sys = *sys_holder;
+    IsoImage iso;
+    iso.set_log([&sys](const std::string& line) { sys.log += line; });
+    DirDisc dir;
+    std::vector<u8> elf_data;
+    std::string argv0;
+
+    auto fail = [&](const std::string& msg) {
+        sys.logf("[manta] %s\n", msg.c_str());
+        save_log(sys);
+        status_out = "Load failed: " + (msg.empty() ? last_log_line(sys.log) : msg) + " (see sdmc:/manta/manta.log)";
+    };
+
+    if (game.kind == GameKind::kIso) {
+        if (!iso.open(game.path)) { fail("ISO error: " + iso.error()); return; }
+        std::string boot = iso.boot_elf_path();
+        if (boot.empty()) {
+            fail("cannot boot from ISO: " +
+                 (iso.error().empty() ? std::string("no boot path in SYSTEM.CNF") : iso.error()));
+            return;
+        }
+        if (!iso.load_file(boot, elf_data)) {
+            fail("cannot load " + boot + " from ISO: " + iso.error());
+            return;
+        }
+        argv0 = boot;
+        sys.file_loader = [&iso](const std::string& p, std::vector<u8>& out) { return iso.load_file(p, out); };
+        sys.file_range_loader = [&iso](const std::string& p, u64 off, u64 size, std::vector<u8>& out) {
+            return iso.load_file_range(p, off, size, out);
+        };
+    } else if (game.kind == GameKind::kDir) {
+        dir.root = game.path;
+        std::string boot = dir.boot_path();
+        if (boot.empty()) { fail("SYSTEM.CNF has no BOOT2 entry"); return; }
+        if (!dir.read(boot, elf_data)) { fail("cannot load " + boot); return; }
+        argv0 = boot;
+        sys.file_loader = [&dir](const std::string& p, std::vector<u8>& out) { return dir.read(p, out); };
+    } else {
+        if (!read_file(game.path, elf_data)) { fail("cannot read " + game.path); return; }
+        argv0 = game.name;
+    }
+
+    u32 entry = 0, gp = 0;
+    if (!elf_load_image(sys, elf_data.data(), elf_data.size(), entry, gp)) {
+        save_log(sys);
+        status_out = "Load failed: " + last_log_line(sys.log) + " (see sdmc:/manta/manta.log)";
+        return;
+    }
+    elf_data.clear();
+    elf_data.shrink_to_fit();
+
+    std::vector<std::string> args;
+    args.push_back(argv0);
+    const u32 kArgvTable = 0x00018000u;
+    const u32 kArgvStrings = 0x00019000u;
+    write_guest_argv(sys, args, kArgvTable, kArgvStrings);
+    sys.exec_ps2(entry, gp, (int)args.size(), kArgvTable);
+    ee_jit_reset();
+    g_next_frame_tick = 0;
+
+    sys.logf("[manta] starting %s: pc=%08x gp=%08x jit=%s (%u MB)\n", game.name.c_str(), entry, gp,
+             jit_ok ? "on" : "off (interpreter)", jit_size_mb);
+
+    const u64 t0 = svcGetSystemTick();
+    u64 last_frame = ~0ull;
+    bool user_stop = false;
+    while (true) {
+        if (!applet_check()) { user_stop = true; break; }
+        padUpdate(pad);
+        if (padGetButtonsDown(pad) & HidNpadButton_Plus) { user_stop = true; break; }
+
+        sys.run_slice();
+        if (sys.exit_requested || sys.halt_cpu) break;
+
+        const bool new_vblank = sys.gs.frame_count != last_frame;
+        if (new_vblank) last_frame = sys.gs.frame_count;
+
+        if ((new_vblank || (sys.idle && !sys.in_irq)) && sys.gs.frame_dirty) {
+            sys.gs_present();
+            present_frame(sys);
+            pace_frame();
+        } else if (sys.idle && !sys.in_irq) {
+            svcSleepThread(500000ULL);  // 0.5 ms: waiting for the next interrupt
+        }
+    }
+    const u64 t1 = svcGetSystemTick();
+    const double secs = t1 > t0 ? (double)(t1 - t0) / 19200000.0 : 0.0;
+
+    if (user_stop && !sys.exit_requested && !sys.halt_cpu) {
+        status_out = strf("%s: stopped (+) | %llu frames | %.2fs", game.name.c_str(),
+                          (unsigned long long)sys.gs.frame_count, secs);
+    } else if (sys.exit_requested) {
+        status_out = strf("%s: exit %d | %llu frames | %llu insns | %.2fs | JIT %u blocks",
+                          game.name.c_str(), sys.exit_code, (unsigned long long)sys.gs.frame_count,
+                          (unsigned long long)sys.insns_run, secs, ee_jit_issued_count());
+    } else {
+        status_out = strf("%s: halted without Exit (deadlock? see sdmc:/manta/manta.log)", game.name.c_str());
+    }
+    sys.logf("[manta] %s\n", status_out.c_str());
+    save_log(sys);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Menu
+// ---------------------------------------------------------------------------------------------
+void draw_menu(u32* px, u32 stride, const std::vector<GameEntry>& games, int sel, int scroll,
+               const std::string& status, bool jit_ok, u32 jit_size_mb) {
+    std::fill(px, px + (size_t)stride * kFbH, kColBg);
+
+    // Header
+    draw_text(px, stride, kListX, 32, "MANTA", kColAccent, 4);
+    draw_text(px, stride, kListX + 5 * 8 * 4 + 18, 48, std::string("v") + MANTA_VERSION, kColDim, 2);
+    draw_text(px, stride, kListX, 78, "PS2 static recompilation runtime for Nintendo Switch", kColText, 1);
+    if (jit_ok) {
+        draw_text_right(px, stride, kFbW - kListX, 48, strf("JIT: AArch64 recompiler, %u MB code cache", jit_size_mb),
+                        kColGreen, 1);
+    } else {
+        draw_text_right(px, stride, kFbW - kListX, 48, "JIT unavailable: interpreter mode", kColWarn, 1);
+    }
+    fill_rect(px, stride, 0, 108, kFbW, 2, kColAccentDim);
+
+    // List header
+    draw_text(px, stride, kListX, 126, "GAMES  sdmc:/manta/games", kColDim, 2);
+    draw_text_right(px, stride, kFbW - kListX, 130, strf("%u item%s", (unsigned)games.size(), games.size() == 1 ? "" : "s"),
+                    kColDim, 1);
+
+    if (games.empty()) {
+        draw_text_centered(px, stride, 260, "No games found", kColText, 3);
+        draw_text_centered(px, stride, 320, "Copy .elf homebrew, disc images (.iso/.img/.bin) or extracted folders", kColDim, 2);
+        draw_text_centered(px, stride, 350, "(folders containing SYSTEM.CNF) into sdmc:/manta/games/", kColDim, 2);
+        draw_text_centered(px, stride, 396, "Then press Y to rescan.", kColAccent, 2);
+    } else {
+        const int total = (int)games.size();
+        for (int row = 0; row < kVisibleRows; row++) {
+            int idx = scroll + row;
+            if (idx >= total) break;
+            const GameEntry& g = games[(size_t)idx];
+            int box_y = kListY + row * kRowH;
+            int ty = box_y + 11;
+            if (idx == sel) {
+                fill_rect(px, stride, kListX, box_y, kListW, 38, kColSelected);
+                fill_rect(px, stride, kListX, box_y, 6, 38, kColAccent);
+            }
+            draw_text(px, stride, kListX + 20, box_y + 15, strf("%02d", idx + 1),
+                      idx == sel ? kColAccent : kColDim, 1);
+            draw_text(px, stride, kListX + 64, ty, fit_text(g.name, 56), idx == sel ? kColText : rgba(205, 212, 224), 2);
+            const char* tag = g.kind == GameKind::kElf ? "ELF" : (g.kind == GameKind::kIso ? "ISO" : "DIR");
+            draw_text_right(px, stride, kFbW - kListX - 24, ty, tag, idx == sel ? kColAccent : kColDim, 2);
+        }
+        if (total > kVisibleRows) {
+            const int track_x = kFbW - kListX - 12;
+            const int track_h = kVisibleRows * kRowH - 4;
+            fill_rect(px, stride, track_x, kListY, 5, track_h, rgba(40, 46, 64));
+            int thumb_h = std::max(24, track_h * kVisibleRows / total);
+            int thumb_y = kListY + (track_h - thumb_h) * scroll / std::max(1, total - kVisibleRows);
+            fill_rect(px, stride, track_x, thumb_y, 5, thumb_h, kColAccent);
+        }
+    }
+
+    // Footer
+    fill_rect(px, stride, 0, 620, kFbW, 2, kColAccentDim);
+    draw_text(px, stride, kListX, 634, "D-Pad: Select    A: Run    Y: Rescan    +: Exit", kColAccent, 2);
+    u32 status_color = kColDim;
+    if (status.find("failed") != std::string::npos || status.find("halted") != std::string::npos)
+        status_color = kColErr;
+    else if (!status.empty() && status != "Ready.")
+        status_color = kColText;
+    draw_text(px, stride, kListX, 674, fit_text(status, 74), status_color, 2);
+}
+
+void render_menu(const std::vector<GameEntry>& games, int sel, int scroll, const std::string& status,
+                 bool jit_ok, u32 jit_size_mb) {
+    u32 stride_bytes = 0;
+    u32* fb = (u32*)framebufferBegin(&g_fb, &stride_bytes);
+    if (!fb) return;
+    draw_menu(fb, stride_bytes / 4, games, sel, scroll, status, jit_ok, jit_size_mb);
+    framebufferEnd(&g_fb);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------------------------
+int main(int argc, char** argv) {
+    (void)argc;
+    (void)argv;
+
+    // libnx already initializes fsp-srv and mounts the SD card as "sdmc:" before main()
+    // (see __libnx_init). Calling fsdevMountSdmc() again fails because the device is
+    // already mounted, so only check that the pre-mounted filesystem is usable.
+    mkdir("sdmc:/manta", 0777);        // EEXIST is fine
+    mkdir("sdmc:/manta/games", 0777);
+    const bool fs_mounted = sd_available();
+
+    NWindow* win = nwindowGetDefault();
+    if (R_FAILED(framebufferCreate(&g_fb, win, kFbW, kFbH, PIXEL_FORMAT_RGBA_8888, 2))) {
+        return 0;
+    }
+    framebufferMakeLinear(&g_fb);
+
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    PadState pad;
+    padInitializeDefault(&pad);
+
+    constexpr u32 kJitSizeMb = 16;
+    const bool jit_ok = ee_jit_init(kJitSizeMb << 20);
+
+    std::vector<GameEntry> games;
+    if (fs_mounted) scan_games(games);
+
+    int sel = 0, scroll = 0;
+    std::string status = fs_mounted ? "Ready. Select a game and press A."
+                                    : "SD card mount failed: sdmc:/ is not available.";
+    bool dirty = true;
+
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        u64 down = padGetButtonsDown(&pad);
+        if (down & HidNpadButton_Plus) break;
+
+        if (down & HidNpadButton_Y) {
+            if (fs_mounted) {
+                scan_games(games);
+                if (sel >= (int)games.size()) sel = (int)games.size() - 1;
+                if (sel < 0) sel = 0;
+                scroll = std::min(scroll, std::max(0, sel));
+                status = games.empty() ? "Rescanned: no games found in sdmc:/manta/games/." : "Rescanned.";
+            }
+            dirty = true;
+        }
+
+        if (!games.empty()) {
+            if (down & HidNpadButton_Down) {
+                sel = (sel + 1) % (int)games.size();
+                dirty = true;
+            }
+            if (down & HidNpadButton_Up) {
+                sel = (sel + (int)games.size() - 1) % (int)games.size();
+                dirty = true;
+            }
+            if ((down & HidNpadButton_A) && (down & HidNpadButton_B) == 0) {
+                // Make sure the selection is on screen, then launch.
+                std::string result;
+                run_game(games[(size_t)sel], &pad, jit_ok, kJitSizeMb, result);
+                status = result;
+                dirty = true;
+            }
+        }
+
+        if (sel < scroll) scroll = sel;
+        if (sel >= scroll + kVisibleRows) scroll = sel - kVisibleRows + 1;
+        if (scroll < 0) scroll = 0;
+
+        if (dirty) {
+            render_menu(games, sel, scroll, status, jit_ok, kJitSizeMb);
+            dirty = false;
+        }
+        svcSleepThread(4000000ULL);  // 4 ms
+    }
+
+    ee_jit_shutdown();
+    if (g_jit_ok) {
+        jitClose(&g_jit);
+        g_jit_ok = false;
+    }
+    framebufferClose(&g_fb);
+    // Filesystem services and the sdmc mount are owned by libnx's startup/exit hooks.
+    return 0;
+}
