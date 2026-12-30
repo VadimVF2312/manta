@@ -120,7 +120,7 @@ struct DmaContext {
                     break;
                 }
                 default:
-                    // IPU / SIF / unknown: no peripheral model; consume silently.
+                    // SIF: serviced by the HLE layer; consume silently.
                     break;
             }
         }
@@ -204,13 +204,49 @@ void System::dmac_finish(int ch) {
     // System::check_irq picks pending channels up directly from D_STAT.
     if (ch < 10) d_stat |= (1u << ch);
     dma_transfers++;
-    if (gs.frame_count >= 195 && gs.frame_count <= 204 && ch <= 2)
-        logf("[dma] f=%llu ch=%d finish d_stat=%08x chcr=%08x\n",
-             (unsigned long long)gs.frame_count, ch, d_stat, dmac[ch].chcr);
+}
+
+// The IPU channels are flow controlled: a transfer stays active until the unit has consumed or
+// produced every quadword. MADR/QWC/TADR track the progress because libmpeg stops the channels
+// and restarts them later from the saved registers.
+bool System::ipu_dma_pull(u64& lo, u64& hi) {
+    DmacChannel& c = dmac[4];
+    if (!(c.chcr & CHCR_STR) || !(d_ctrl & 1) || (d_enable_w & 0x10000u)) return false;
+    const bool chain = ((c.chcr >> 2) & 3) == 1;
+    for (int guard = 0; c.qwc == 0; guard++) {
+        if (!chain || guard >= 4096) { dmac_finish(4); return false; }
+        u64 tag_lo = 0, tag_hi = 0;
+        dma_read(*this, c.tadr, tag_lo, tag_hi);
+        DmaContext ctx(*this, 4);
+        const bool end = ctx.process_tag(c.madr, c.tadr, c.qwc, tag_lo, tag_hi) != 0;
+        if (end && c.qwc == 0) { dmac_finish(4); return false; }
+    }
+    dma_read(*this, c.madr, lo, hi);
+    c.madr += 16;
+    if (--c.qwc == 0) {
+        // CHCR.TAG still holds the current tag, also after a stop and restart.
+        const u32 id = (c.chcr >> 28) & 7u;
+        const bool irq_end = (c.chcr & CHCR_TIE) && (c.chcr & 0x80000000u);
+        if (!chain || id == 0 || id == 7 || irq_end) dmac_finish(4);
+    }
+    return true;
+}
+
+void System::ipu_dma_drain() {
+    DmacChannel& c = dmac[3];
+    if (!(c.chcr & CHCR_STR) || !(d_ctrl & 1) || (d_enable_w & 0x10000u)) return;
+    u64 lo, hi;
+    while (c.qwc && ipu_out_pop(lo, hi)) {
+        bus.write128(dma_phys(c.madr), lo, hi);
+        c.madr += 16;
+        c.qwc--;
+    }
+    if (!c.qwc) dmac_finish(3);
 }
 
 void System::dmac_run_channel(int ch) {
     if (ch < 0 || ch >= 10) return;
+    if (ch == 3 || ch == 4) { ipu_pump(); return; }
     DmacChannel& c = dmac[ch];
     if (!(c.chcr & CHCR_STR)) return;
     if (!(d_ctrl & 1)) return;  // DMA master disabled
@@ -238,10 +274,6 @@ void System::dmac_run_channel(int ch) {
         while (!done && guard++ < 4096) {
             u64 tag_lo = 0, tag_hi = 0;
             dma_read(*this, tadr, tag_lo, tag_hi);
-            if (gs.frame_count >= 195 && gs.frame_count <= 204 && ch <= 2)
-                logf("[dma] f=%llu ch=%d tag@%08x lo=%016llx hi=%016llx\n",
-                     (unsigned long long)gs.frame_count, ch, tadr,
-                     (unsigned long long)tag_lo, (unsigned long long)tag_hi);
             u32 qwc = 0;
             bool end = ctx.process_tag(madr, tadr, qwc, tag_lo, tag_hi) != 0;
             if (c.chcr & CHCR_TTE) ctx.transfer_tag_hi(tag_hi);
@@ -339,10 +371,6 @@ void System::dmac_write(u32 off, u32 v) {
                     break;
                 }
                 c.chcr = v;
-                if (start && gs.frame_count >= 195 && gs.frame_count <= 204)
-                    logf("[dma] f=%llu ch=%d start chcr=%08x madr=%08x qwc=%04x tadr=%08x mode=%u tte=%u tie=%u d_stat=%08x d_ctrl=%x\n",
-                         (unsigned long long)gs.frame_count, ch, v, c.madr, c.qwc & 0xFFFF, c.tadr,
-                         (v >> 2) & 3, (v >> 6) & 1, (v >> 7) & 1, d_stat, d_ctrl);
                 if (start) dmac_run_channel(ch);
                 break;
             }

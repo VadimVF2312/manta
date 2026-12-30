@@ -31,6 +31,14 @@ void vif_irq(Vif& v, int idx, System& s) {
     }
 }
 
+// MSCAL/MSCALF/MSCNT latch ITOP and TOP for the program and swap the VU1 double buffer.
+void vif_start_vu1(Vif& v) {
+    v.itop = v.itops;
+    v.top = v.tops;
+    v.stat ^= 1u << 7;  // DBF
+    v.tops = (v.stat & (1u << 7)) ? (v.base + v.ofst) & 0x3FFu : v.base;
+}
+
 // Decode one source item (gsize bytes) into four raw 32-bit components.
 void decode_item(const u8* src, u32 gsize, u32 fmt, bool uns, u32 out[4]) {
     int vn = (int)((fmt >> 2) & 3);
@@ -439,14 +447,14 @@ void System::vif_push32(int idx, u32 w) {
             if (idx == 1) {
                 v.ofst = imm & 0x3FFu;
                 v.stat &= ~(1u << 7);  // DBF = 0
-                v.base = v.tops;
+                v.tops = v.base;
             }
             break;
         case 0x03:  // BASE (VIF1)
             if (idx == 1) v.base = imm & 0x3FFu;
             break;
         case 0x04:  // ITOP
-            v.itop = imm & 0x3FFu;
+            v.itops = imm & 0x3FFu;
             break;
         case 0x05:  // STMOD
             v.mode = imm & 3u;
@@ -466,6 +474,7 @@ void System::vif_push32(int idx, u32 w) {
         case 0x15:  // MSCALF
             if (idx == 1) {
                 v.stat |= (1u << 2);  // VEW
+                vif_start_vu1(v);
                 vu_exec_micro(1, imm & 0xFFFFu, 0);
                 v.stat &= ~(1u << 2);
             }
@@ -473,6 +482,7 @@ void System::vif_push32(int idx, u32 w) {
         case 0x17:  // MSCNT
             if (idx == 1) {
                 v.stat |= (1u << 2);
+                vif_start_vu1(v);
                 vu_exec_micro(1, 0xFFFFFFFFu, 0);
                 v.stat &= ~(1u << 2);
             }

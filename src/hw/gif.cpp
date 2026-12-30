@@ -17,9 +17,6 @@ inline void gif_finish_packet(Gif& g) {
 
 // Handle one 128-bit PACKED data quadword for register descriptor `reg`.
 void gif_packed_write(System& s, u32 reg, const u32 w[4]) {
-    if (s.gs.frame_count >= 196 && s.gs.frame_count <= 203 && reg != 0x0E)
-        s.logf("[gif] PK f=%llu reg=%02x w=%08x %08x %08x %08x\n",
-               (unsigned long long)s.gs.frame_count, reg, w[0], w[1], w[2], w[3]);
     switch (reg) {
         case 0x0:  // PRIM
             s.gs_write_reg(0x00, w[0] & 0x7FFu);
@@ -64,16 +61,12 @@ void gif_packed_write(System& s, u32 reg, const u32 w[4]) {
         }
         case 0x0A: {  // FOG (F is in bits 100-107 = w3 bits 4-11)
             u64 f = (w[3] >> 4) & 0xFFu;
-            s.gs_write_reg(0x0A, f);
+            s.gs_write_reg(0x0A, f << 56);
             break;
         }
         case 0x0E: {  // A+D: data = w0,w1 ; register address = w2[7:0]
             u64 data = (u64)w[0] | ((u64)w[1] << 32);
             u32 addr = w[2] & 0xFFu;
-            if (s.gs.frame_count >= 196 && s.gs.frame_count <= 203)
-                s.logf("[gif] AD f=%llu addr=%02x data=%016llx w2=%08x w3=%08x\n",
-                       (unsigned long long)s.gs.frame_count, addr,
-                       (unsigned long long)data, w[2], w[3]);
             if (addr != 0x0F) s.gs_write_reg(addr, data);
             break;
         }
@@ -110,10 +103,6 @@ void System::gif_tag(u64 lo, u64 hi) {
     if (g.nreg == 0) g.nreg = 16;
 
     for (int i = 0; i < 16; i++) g.reg_list[i] = (u32)((hi >> (i * 4)) & 0xFu);
-    if (gs.frame_count >= 196 && gs.frame_count <= 203)
-        logf("[gif] tag f=%llu nloop=%u eop=%u pre=%u prim=%03x flg=%u nreg=%u regs=%016llx\n",
-             (unsigned long long)gs.frame_count, g.nloop, g.eop, g.pre, g.prim, g.flg, g.nreg,
-             (unsigned long long)hi);
 
     // The GS Q register is initialised to 1.0f when a GIFtag is read.
     gs.rgbaq = (gs.rgbaq & 0xFFFFFFFFull) | (0x3F800000ull << 32);
@@ -208,9 +197,6 @@ void System::gif_push_qword(u64 q) {
 }
 
 void System::gif_reg_write(u32 reg, u64 data) {
-    if (gs.frame_count >= 196 && gs.frame_count <= 203)
-        logf("[gif] RL f=%llu reg=%02x data=%016llx\n",
-             (unsigned long long)gs.frame_count, reg & 0xFFu, (unsigned long long)data);
     gs_write_reg(reg & 0xFFu, data);
 }
 

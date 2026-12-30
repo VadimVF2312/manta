@@ -7,7 +7,7 @@ cd /d "%~dp0\.."
 set MODE=%~1
 if "%MODE%"=="" set MODE=msvc
 
-set SRC=pc\main.cpp src\ee\step.cpp src\ee\mmi.cpp src\ee\cop2.cpp src\ee\translate.cpp src\bus.cpp src\system.cpp src\vu.cpp src\hw\dmac.cpp src\hw\vif.cpp src\hw\gif.cpp src\hw\gs.cpp src\loader\elf.cpp src\loader\iso.cpp
+set SRC=pc\main.cpp pc\window.cpp src\ee\step.cpp src\ee\mmi.cpp src\ee\cop2.cpp src\ee\translate.cpp src\bus.cpp src\system.cpp src\vu.cpp src\hw\dmac.cpp src\hw\vif.cpp src\hw\gif.cpp src\hw\ipu.cpp src\hw\gs.cpp src\loader\elf.cpp src\loader\iso.cpp
 
 if not exist build_pc mkdir build_pc
 
@@ -27,5 +27,5 @@ if "%VSDIR%"=="" (
 )
 call "%VSDIR%\Common7\Tools\VsDevCmd.bat" -arch=amd64 -no_logo >nul
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /O2 /EHsc /utf-8 /W3 /D_CRT_SECURE_NO_WARNINGS /I src /Fe:build_pc\manta.exe /Fo:build_pc\ %SRC% user32.lib gdi32.lib
+cl /nologo /MP /std:c++17 /O2 /EHsc /utf-8 /W3 /D_CRT_SECURE_NO_WARNINGS /I src /Fe:build_pc\manta.exe /Fo:build_pc\ %SRC% user32.lib gdi32.lib
 exit /b %ERRORLEVEL%

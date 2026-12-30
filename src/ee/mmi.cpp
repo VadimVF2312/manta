@@ -601,8 +601,7 @@ static void mmi_misc(EeCpu& c, u32 insn, u32 fn) {
             for (int i = 0; i < 2; i++) {
                 u32 v = s.w[i];
                 u32 mag = (v & 0x80000000u) ? ~v : v;
-                u32 cnt = mag ? clz32(mag) + 1 : 32u;
-                res[i] = cnt - 1;
+                res[i] = clz32(mag) - 1;  // leading bits equal to the sign bit, not counting it
             }
             c.gpr[rd][0] = (u64)res[0] | ((u64)res[1] << 32);
             break;

@@ -4,18 +4,12 @@
 // recompiler is only active when built for an AArch64 target (the Switch build).
 // With --no-window (or on a platform without Win32 support) this is a headless
 // command line runner suitable for automated tests and CI.
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 #include "../src/system.h"
 #include "../src/loader/elf.h"
 #include "../src/loader/iso.h"
 #include "../src/ee/cpu.h"
 #include "../src/version.h"
+#include "window.h"
 
 #include <algorithm>
 #include <chrono>
@@ -25,7 +19,6 @@
 #include <fstream>
 #include <memory>
 #include <string>
-#include <thread>
 #include <vector>
 
 // ---------------------------------------------------------------------------------------------
@@ -47,7 +40,9 @@ struct Options {
     bool no_window = false;
     bool stats = false;
     bool trace = false;
-    int scale = 1;
+    std::string config;
+    bool fullscreen = false;
+    int scale = 0;
     u32 jit_size = 16u << 20;
 };
 
@@ -65,12 +60,18 @@ void usage() {
         "  --screenshot FILE   save the last presented frame as a 24-bit BMP\n"
         "  --log FILE          write the emulator log to FILE\n"
         "  --stats             print run statistics to stdout\n"
-        "  --scale N           window scale factor (default 1)\n"
+        "  --config FILE       settings file (default: manta.ini next to the program)\n"
+        "  --scale N           window size 640x480 times N for this run\n"
+        "  --fullscreen        start in full screen for this run\n"
         "  --trace             verbose log callback to stderr\n"
         "  --jit-size N        recompiler code cache size (AArch64 builds)\n"
         "  --version           print version\n"
         "  --help              show this help\n",
         MANTA_VERSION);
+    std::printf(
+        "\n"
+        "Resolution, aspect ratio, scaling, frame limit and keys are changed in the window menu.\n"
+        "F11 or Alt+Enter toggles full screen; Esc leaves full screen, then quits.\n");
 }
 
 bool read_file(const std::string& path, std::vector<u8>& out) {
@@ -213,6 +214,8 @@ int main(int argc, char** argv) {
         if (a == "--log" && i + 1 < argc) { opt.log = argv[++i]; continue; }
         if (a == "--screenshot" && i + 1 < argc) { opt.screenshot = argv[++i]; continue; }
         if ((a == "--no-window" || a == "--headless")) { opt.no_window = true; continue; }
+        if (a == "--config" && i + 1 < argc) { opt.config = argv[++i]; continue; }
+        if (a == "--fullscreen") { opt.fullscreen = true; continue; }
         if (a == "--stats") { opt.stats = true; continue; }
         if (a == "--trace") { opt.trace = true; continue; }
         if (a == "--frames" && i + 1 < argc) {
@@ -329,115 +332,22 @@ int main(int argc, char** argv) {
     // Attempt to initialise the recompiler (only succeeds on AArch64 builds).
     ee_jit_init(16u << 20);
 
-    bool want_window = false;
-#if defined(_WIN32)
-    want_window = !opt.no_window;
-#else
-    (void)opt.scale;
-#endif
     auto t0 = std::chrono::steady_clock::now();
 
-#if defined(_WIN32)
-    if (want_window) {
-        struct WindowState {
-            System* sys = nullptr;
-            int scale = 1;
-            bool running = true;
-        } ws;
-        ws.sys = &sys;
-        ws.scale = opt.scale;
-
-        WNDCLASSA wc = {};
-        wc.lpfnWndProc = [](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
-            WindowState* st = (WindowState*)GetWindowLongPtrA(hwnd, GWLP_USERDATA);
-            switch (msg) {
-                case WM_CLOSE:
-                    if (st) { st->running = false; st->sys->exit_requested = true; st->sys->halt_cpu = true; }
-                    DestroyWindow(hwnd);
-                    return 0;
-                case WM_DESTROY:
-                    PostQuitMessage(0);
-                    return 0;
-                case WM_KEYDOWN:
-                    if (wp == VK_ESCAPE && st) { st->running = false; st->sys->exit_requested = true; st->sys->halt_cpu = true; }
-                    return 0;
-                default:
-                    return DefWindowProcA(hwnd, msg, wp, lp);
-            }
-        };
-        wc.hInstance = GetModuleHandleA(nullptr);
-        wc.lpszClassName = "MantaWindowClass";
-        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
-        RegisterClassA(&wc);
-        int win_w = std::max(320, sys.gs.out_w * ws.scale);
-        int win_h = std::max(240, sys.gs.out_h * ws.scale);
-        RECT rc = {0, 0, win_w, win_h};
-        AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
-        HWND hwnd = CreateWindowA("MantaWindowClass", "Manta", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                                  CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
-                                  nullptr, nullptr, wc.hInstance, nullptr);
-        if (hwnd) SetWindowLongPtrA(hwnd, GWLP_USERDATA, (LONG_PTR)&ws);
-        u64 start_frames = sys.gs.frame_count;
-        u64 last_frames = start_frames;
-        u64 slices = 0;
-        while (ws.running && !sys.exit_requested && !sys.halt_cpu) {
-            MSG msg;
-            while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                if (msg.message == WM_QUIT) ws.running = false;
-                TranslateMessage(&msg);
-                DispatchMessageA(&msg);
-            }
-            if (!ws.running) break;
-            sys.run_slice();
-            slices++;
-            if (sys.gs.frame_count != last_frames) {
-                last_frames = sys.gs.frame_count;
-                sys.gs_present();
-                if (hwnd) {
-                    // Size the client area to the new output size on the first frame.
-                    RECT cr;
-                    GetClientRect(hwnd, &cr);
-                    int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
-                    int dw = std::max(1, sys.gs.out_w) * ws.scale;
-                    int dh = std::max(1, sys.gs.out_h) * ws.scale;
-                    if (cw != dw || ch != dh) {
-                        RECT wr = {0, 0, dw, dh};
-                        AdjustWindowRect(&wr, WS_OVERLAPPEDWINDOW, FALSE);
-                        SetWindowPos(hwnd, nullptr, 0, 0, wr.right - wr.left, wr.bottom - wr.top,
-                                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-                    }
-                    InvalidateRect(hwnd, nullptr, FALSE);
-                    UpdateWindow(hwnd);
-                    PAINTSTRUCT ps;
-                    HDC hdc = BeginPaint(hwnd, &ps);
-                    RECT r2;
-                    GetClientRect(hwnd, &r2);
-                    BITMAPINFO bi = {};
-                    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                    bi.bmiHeader.biWidth = sys.gs.out_w;
-                    bi.bmiHeader.biHeight = -sys.gs.out_h;  // top-down
-                    bi.bmiHeader.biPlanes = 1;
-                    bi.bmiHeader.biBitCount = 32;
-                    bi.bmiHeader.biCompression = BI_RGB;
-                    if (!sys.gs.out.empty())
-                        StretchDIBits(hdc, 0, 0, r2.right - r2.left, r2.bottom - r2.top,
-                                      0, 0, sys.gs.out_w, sys.gs.out_h, sys.gs.out.data(), &bi,
-                                      DIB_RGB_COLORS, SRCCOPY);
-                    EndPaint(hwnd, &ps);
-                }
-                if (opt.frames && (sys.gs.frame_count - start_frames) >= opt.frames) break;
-                if (hwnd && IsWindowVisible(hwnd))
-                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
-            }
-            if (slices > 200000000ull) break;
-        }
+    WindowOptions wo;
+    wo.config = opt.config;
+    if (wo.config.empty()) {
+        const std::string exe = argc > 0 ? argv[0] : "";
+        const size_t slash = exe.find_last_of("/\\");
+        wo.config = (slash == std::string::npos ? std::string() : exe.substr(0, slash + 1)) + "manta.ini";
+    }
+    wo.scale = opt.scale;
+    wo.fullscreen = opt.fullscreen;
+    wo.frames = opt.frames;
+    if (!opt.no_window && run_window(sys, wo)) {
         sys.gs_present();
-        if (opt.screenshot.size()) write_bmp(opt.screenshot, sys.gs.out, sys.gs.out_w, sys.gs.out_h);
-        if (hwnd) DestroyWindow(hwnd);
-    } else
-#endif
-    {
+        if (!opt.screenshot.empty()) write_bmp(opt.screenshot, sys.gs.out, sys.gs.out_w, sys.gs.out_h);
+    } else {
         // Headless run.
         if (opt.trace || opt.stats || opt.log.size() || opt.screenshot.size()) {
             // keep stderr quiet unless tracing

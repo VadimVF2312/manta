@@ -5,27 +5,18 @@ https://github.com/VadimVF2312/manta (ветка `main`).
 
 ## Текущий статус (30.12.2026)
 
-- **Прогресс загрузки**: розничный образ *The Getaway: Black Monday* (USA) на PC-сборке
-  проходит `SYSTEM.CNF` → `SCUS_974.08`, HLE-ядро, SIF HLE, handshake PFS-клиента и
-  47 реальных чтений PFS через `PACK_EE` (последнее — `menu\tex\dl_eng.gim`). После этого
-  новых RPC-чтений нет: игра остаётся в цикле синхронизации кадров (VBlank/GS IRQ,
-  семафоры 41/42/43) и повторно рисует только текст.
-- **Графика**: исправлены TTE и тег-цепочки DMAC, VIF DIRECT, GIF IMAGE/TRX, IMR/SIGNAL/
-  FINISH, ADC-пропуск XYZ2, сброс примитива по PRIM, `gs_reset`/`gs_present` (640×448),
-  раскладка CLUT (8×2, stride 256 байт при DBW=1) и интерполяция U/V для спрайтов и
-  не-gouraud треугольников. В кадрах 230–600 видны 4 строки текста (bbox 117..625 ×
-  171..250, 6525 ненулевых пикселей, серый/жёлтый) вместо magenta-мусора. Фон и 3D-сцена
-  пока не рисуются.
-- **Проверки**: PC MSVC собирается; `tests/e2e.py` — 14/14 PASS; `tests/jit_parity.py` —
-  19/19 PASS (после переименования локального `tests/dis.py`, который перекрывал
-  стандартный модуль `dis`); Switch NRO собирается devkitA64 (EXIT=0), но свежая сборка
-  на консоли не проверялась.
-- **Следующие шаги**: выяснить, почему после загрузки меню нет новых чтений/фона и не
-  появляется 3D-сцена (инструменты: `pcsample`, `pchist`, `watch`, `rundump` в
-  `tests/diag_getaway.cpp`), проверить выбор display/draw framebuffer (`FRAME_1` vs
-  `DISPFB1`), добавить на Switch периодический сброс `manta.log` и статус/ошибки на экране,
-  пересобрать NRO и проверить на консоли, затем убрать временные `[dbg]`/`[trx]`/`[px]`
-  логи.
+- **Прогресс**: *The Getaway: Black Monday* (USA) на PC проигрывает вступительный ролик, открывает
+  главное меню, принимает ввод и запускает новую игру. Первая сцена на движке отправляет примитивы
+  (к кадру 1650 — 379 тыс.), но кадр полностью белый.
+- **Последние исправления**: VU1 — переключение TOP/TOPS/DBF по MSCAL/MSCNT, `OFFSET` ставит
+  TOPS=BASE, XGKICK разбирает FLG (2 бита) и NREG (4 бита) и идёт до EOP. До этого пакет с событием
+  GS терялся, и игра вечно ждала в цикле `0x251140`.
+- **Сделано раньше в этой версии**: IPU, новый GS с реальной раскладкой VRAM, ввод, настройки PC и
+  Switch, протокол звукового модуля, индекс паков `SceeWhPk`, период VBlank 2 460 060 циклов.
+- **Проверки (30.12.2026)**: сборка PC; e2e 14/14; JIT parity 19/19; `frontend_test` проходит; NRO
+  собирается. На консоли текущая сборка не запускалась.
+- **Следующий шаг**: найти причину белого кадра первой сцены (пост-обработка, blending, выход VU1
+  или вывод DISPFB).
 
 ## Что готово (базовая версия 0.1.0)
 
@@ -35,7 +26,7 @@ https://github.com/VadimVF2312/manta (ветка `main`).
   загрузок-сохранений RDRAM, C++-хелперы для FPU/MMI/COP2/сисколлов, сцепление блоков
   через `ee_jit_next`.
 - **Память и периферия**: RDRAM 32 МБ, scratchpad, VU0/VU1, BIOS aperture; DMAC
-  (VIF0/VIF1/GIF/SPR, заглушки IPU, SIF HLE), VIF UNPACK (S/V2/V3/V4, включая V4-5, маски,
+  (VIF0/VIF1/GIF/SPR/IPU, SIF HLE), VIF UNPACK (S/V2/V3/V4, включая V4-5, маски,
   STCYCL), GIF (PACKED/REGLIST/IMAGE, A+D), GS (программный растеризатор точек/линий/
   спрайтов/треугольников, текстуры, alpha/depth-тесты, blend, scissor, вывод кадра),
   интерпретатор микрокода VU0/VU1 (`src/vu.cpp`).
@@ -58,7 +49,7 @@ https://github.com/VadimVF2312/manta (ветка `main`).
   - Меню 1280×720 RGBA_8888 со сканированием `sdmc:/manta/games/` (`.elf`, `.iso`/`.img`/
     `.bin`, папки с `SYSTEM.CNF`), прокруткой, статусом JIT и результатом последнего запуска.
   - Запуск выбранной программы, вывод кадра с сохранением пропорций (nearest neighbor),
-    темп ~60 Гц, `+` — вернуться в меню, `appletMainLoop`, лог в `sdmc:/manta/manta.log`
+    темп ~60 Гц, `+` и `−` вместе — вернуться в меню, `X` в меню — настройки, `appletMainLoop`, лог в `sdmc:/manta/manta.log`
     (включая строки `[iso] ...` и причину ошибки загрузки образа).
   - NRO собирается с `NROFLAGS = --nacp=$(OUTPUT).nacp --icon=$(APP_ICON)`: внутрь встроены
     NACP с названием «Manta» / автором / версией и иконка libnx по умолчанию, поэтому hbmenu
@@ -73,7 +64,7 @@ https://github.com/VadimVF2312/manta (ветка `main`).
 | `pc\build.bat msvc` (MSVC x64, `/W3`) | собирается, предупреждений нет |
 | `python tests\e2e.py` | **14/14 PASS** (8 базовых + 6 по образам дисков) |
 | Чтение ISO9660/UDF/raw 2352 | проверено на синтетических образах `tests/disc_images.py` |
-| Реальные розничные образы PS2 | **НЕ ПРОВЕРЯЛИСЬ** — образов игр в окружении нет |
+| Реальные розничные образы PS2 | *The Getaway: Black Monday* (USA): ролик, меню, запуск новой игры; первая сцена белая |
 | `tests/jit_harness.exe` + `tests/jit_parity.py` (Unicorn ARM64) | **19 passed, 0 failed**; каждый сценарий в двух режимах: одиночные вызовы блоков и сцепленная цепочка блоков через `ee_jit_next` |
 | `make -j4` в `switch/` (devkitA64/libnx, чистый build) | собирается без предупреждений, `manta.nro` ≈ 0.96 МБ; NACP «Manta» и иконка встроены (проверено поиском байтов в NRO) |
 | Запуск `manta.nro` на Nintendo Switch | пользователь запустил на консоли: меню и чтение ISO работают; после краша в JIT-цепочке (`Bus::write128`, `manta+0x8578`) исправлен эпилог, повторный запуск ещё не подтверждён (консоли в среде разработки нет) |
@@ -131,8 +122,7 @@ make -j4
 - GS `gs.out` — буфер представления, `0x00RRGGBB` на пиксель; Switch конвертирует в
   `RGBA_8888` (R в младшем байте). `gs_present()` при нулевых DISPLAY-регистрах падает на
   FRAME_1 640×448.
-- В `gs_reset()` `prmodecont = 0` (в PCSX2, возможно, по умолчанию AC=1 — не проверено на
-  реальных программах; e2e-тест задаёт `PRMODECONT=1` явно).
+- В `gs_reset()` `prmodecont = 1`: атрибуты берутся из PRIM, пока программа не выберет PRMODE.
 - `System` занимает ~40 МБ — создавать только в куче (`std::make_unique<System>()`).
 - MSYS2 `g++` в PATH даёт бинарники с Cygwin-рантаймом, которые падают на старте; для
   harness это исторически работало, для PC-раннера используйте MSVC.
@@ -180,18 +170,11 @@ make -j4
 
 ## Что делать дальше (обновлено 30.12.2026)
 
-1. **Довести загрузку *The Getaway***: выяснить, что ждёт главный поток после
-   `menu\tex\dl_eng.gim` (нет новых RPC-чтений; активность — VBlank/GS IRQ, семафоры
-   41/42/43, циклы `0x30680c..` и `0x437c80..`), почему не рисуются фон и 3D-сцена и какой
-   framebuffer должен выводиться (`FRAME_1` vs `DISPFB1`). Инструменты: `pcsample`,
-   `pchist`, `watch`, `rundump` в `tests/diag_getaway.cpp`.
-2. **Switch**: добавить периодический сброс `manta.log` и статус/ошибки на экране,
-   пересобрать NRO, проверить на консоли свежую сборку с GS/CLUT-исправлениями; затем
-   проброс ввода с геймпада в гостя.
-3. **Звук и IOP**: SPU2/аудио пока отсутствуют; проверить достаточность синтетических
-   ответов PAD/CDVD/LOADFILE/PFS, при необходимости расширить HLE.
-4. **GS**: подтвердить/уточнить CLUT для PSMT8 и 32bpp, depth-test, alpha/blend, проверить
-   `PRMODECONT` по умолчанию, SYNC/CSR/VSYNC; в перспективе — swizzle-раскладка VRAM.
+1. **Первая сцена *The Getaway***: выяснить, почему кадр белый, и дойти до игрового процесса.
+   Инструменты: `tests/diag_getaway.cpp` (`stopframe`, `pcsample`, `watch`, `rundump`).
+2. **Switch**: проверить на консоли текущую сборку, ввод, экран настроек и скорость.
+3. **Звук**: SPU2 и вывод звука. Сейчас команды SOUNDSYS и 989snd только отслеживаются.
+4. **Карта памяти и GS**: сохранения; mipmap, DIMX, SCANMSK; рендер в повышенном разрешении.
 5. **Образы дисков**: проверить другие розничные ISO/UDF-образы; при необходимости —
    multi-extent ISO9660, Rock Ridge/Joliet, UDF Type 2/virtual/sparable/metadata, VAT,
    `.cso/.chd`, CDVD/TOC.
@@ -199,7 +182,7 @@ make -j4
    `_ExecPS2`/`LoadExecPS2` (в т.ч. argv), кэши/MMU/TLB, точность таймеров.
 7. **VIF/VU/DMAC**: покрыть тестами остальные форматы UNPACK, маски, MPG/DIRECT,
    обратные направления DMA, VU-конвейерные задержки; SIF/IPU.
-8. **Фронтенд Switch**: не-ASCII имена (сейчас `?`), настройки, FPS, безопасное
+8. **Фронтенд Switch**: не-ASCII имена (сейчас `?`), безопасное
    завершение.
 9. **Тесты и чистка**: добавить e2e/регрессии на DMAC TTE и VIF DIRECT, GIF IMAGE/TRX,
    PACKED XYZ2/ST/RGBA/UV, CLUT, SIF/RPC/IRQ, PFS-отложенное завершение; убрать временные
@@ -212,11 +195,12 @@ make -j4
 - `src/ee/cpu.h`, `step.cpp`, `mmi.cpp`, `cop2.cpp`, `translate.cpp` — EE CPU, эталонный
   интерпретатор, MMI/COP2, JIT-транслятор и кэш.
 - `src/bus.h/.cpp`, `src/a64.h`, `src/vu.cpp`, `src/common.h`, `src/version.h`.
-- `src/hw/dmac.cpp`, `vif.cpp`, `gif.cpp`, `gs.cpp` — периферия и GS-часть.
+- `src/hw/dmac.cpp`, `vif.cpp`, `gif.cpp`, `gs.cpp`, `ipu.cpp` — периферия, GS и IPU.
+- `src/frontend.h` — настройки и масштабирование; `src/pfs_pack.h` — индекс паков.
 - `src/loader/elf.*`, `iso.*` — загрузчики ELF32 и образов ISO9660/UDF/raw 2352 с логированием.
-- `pc/main.cpp`, `pc/build.bat` — PC-раннер и сборка.
+- `pc/main.cpp`, `pc/window.*`, `pc/build.bat` — PC-раннер, окно с настройками и сборка.
 - `switch/main.cpp`, `switch/Makefile`, `switch/font8x8.h` — Switch-фронтенд и шрифт.
 - `tests/e2e.py`, `tests/mips_asm.py`, `tests/disc_images.py`, `tests/jit_harness.cpp`,
-  `tests/jit_parity.py`.
+  `tests/jit_parity.py`, `tests/frontend_test.cpp`.
 - `README.md`, `docs/design.md`, `LICENSE`, `THIRD_PARTY_LICENSES.md`.
 - `build_pc/manta.exe`, `switch/manta.nro` (также `manta.elf`, `manta.nacp`) — артефакты сборки.

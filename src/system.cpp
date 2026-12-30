@@ -2,6 +2,7 @@
 // EE kernel HLE (cooperative threads, semaphores, syscalls).
 #include "system.h"
 #include "loader/elf.h"
+#include "pfs_pack.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -89,8 +90,10 @@ void System::reset() {
     d_enable_w = 0;
     for (int i = 0; i < 2; i++) vif_reset(i);
     gif_reset();
+    ipu = Ipu{};
     gs_reset();
     sif = Sif{};
+    pad = GuestPadState{};
     // The IOP has finished booting and initialized SIFCMD by the time a game runs.
     // Mirror what sif_cmd_init() waits for on SMFLAG (SIFINIT | CMDINIT | BOOTEND),
     // and expose a plausible IOP-side SIF command buffer address in SMCOM.
@@ -273,8 +276,8 @@ void System::timers_write(int n, u32 off, u32 v) {
     switch (off & 0x7FF) {
         case 0x00: t.count = v & 0xFFFF; break;
         case 0x10: {
-            // Interrupt flags are write-0-to-clear: writing 0 clears, 1 preserves.
-            u32 keep = (t.mode & 0xC00u) & (v & 0xC00u);
+            // CMPF/OVFF are write-1-to-clear: writing 1 clears, 0 preserves.
+            u32 keep = (t.mode & 0xC00u) & ~v;
             bool was_enabled = (t.mode & 0x80u) != 0;
             t.mode = (v & ~0xC00u) | keep;
             if (!was_enabled && (t.mode & 0x80u)) t.last_count = counter;
@@ -297,6 +300,7 @@ u32 System::io_read(u32 p, int size) {
         int n = (int)((p - 0x10000000u) >> 11);
         return timers_read(n, p & 0x7FF);
     }
+    if (p >= 0x10002000u && p < 0x10002040u) return ipu_read(p - 0x10002000u);
     if (p >= 0x10003000u && p < 0x10003800u) return gif_read(p - 0x10003000u);
     if (p >= 0x10003800u && p < 0x10003C00u) return vif_read(0, p - 0x10003800u);
     if (p >= 0x10003C00u && p < 0x10004000u) return vif_read(1, p - 0x10003C00u);
@@ -332,6 +336,7 @@ void System::io_write(u32 p, u32 v, int size) {
         timers_write(n, p & 0x7FF, v);
         return;
     }
+    if (p >= 0x10002000u && p < 0x10002040u) { ipu_write(p - 0x10002000u, v); return; }
     if (p >= 0x10003000u && p < 0x10003800u) { gif_write(p - 0x10003000u, v); return; }
     if (p >= 0x10003800u && p < 0x10003C00u) { vif_write(0, p - 0x10003800u, v); return; }
     if (p >= 0x10003C00u && p < 0x10004000u) { vif_write(1, p - 0x10003C00u, v); return; }
@@ -379,7 +384,11 @@ void System::io_write(u32 p, u32 v, int size) {
         }
         return;
     }
-    if (p == 0x1000F590u) { d_enable_w = v; return; }
+    if (p == 0x1000F590u) {
+        d_enable_w = v;
+        if (!(v & 0x10000u)) ipu_pump();  // IPU DMA resumes when CPND clears
+        return;
+    }
     if (p >= 0x12000000u && p < 0x12002000u) { gs_priv_write(p - 0x12000000u, v, size); return; }
 }
 
@@ -389,6 +398,11 @@ void System::io_write128(u32 p, u64 lo, u64 hi) {
     if (p >= 0x10006000u && p < 0x10007000u) {
         gif_push_qword(lo);
         gif_push_qword(hi);
+        return;
+    }
+    if (p >= 0x10007010u && p < 0x10007020u) {  // IPU input FIFO
+        ipu_in_append(lo, hi);
+        ipu_pump();
         return;
     }
     if (p >= 0x12000000u && p < 0x12002000u) {
@@ -484,6 +498,8 @@ void System::gs_priv_write(u32 p, u32 v, int size) {
 
 void System::vblank() {
     gs.frame_count++;
+    pad_update_all();
+    soundsys_vblank();
     gs.csr |= 0x08ull;  // VSINT flag
     intc_raise(2);      // VBLANK start
     intc_raise(3);      // VBLANK end
@@ -587,10 +603,10 @@ void System::sif_iop_send_packet(const u32* words, u32 word_count) {
     sif_iop_pump();
 }
 
-// Queue an RPC bind request from the synthetic IOP (playing PFS.IRX) to the game's
-// EE-side RPC server SID 0x791. The EE replies with a REND packet carrying the server
-// pointers, which we capture in sif_iop_receive.
-void System::sif_iop_queue_ee_bind() {
+// Queue an RPC bind request from the synthetic IOP to one of the game's EE-side RPC servers
+// (PFS.IRX uses SID 0x791, SOUNDSYS.IRX 0x1231). The EE replies with a REND packet carrying
+// the server pointers, which we capture in sif_iop_receive.
+void System::sif_iop_queue_ee_bind(u32 sid, u32 cd) {
     u32 w[16] = {};
     w[0] = 0x40u;          // psize:8 | dsize:24 (no extra data)
     w[1] = 0;
@@ -599,36 +615,37 @@ void System::sif_iop_queue_ee_bind() {
     w[4] = 6;              // rec_id
     w[5] = sif.pfs_pkt;
     w[6] = sif.pfs_rpc_id++;
-    w[7] = sif.pfs_cd;
-    w[8] = 0x791u;         // SID
+    w[7] = cd;
+    w[8] = sid;
     sif_iop_send_packet(w, 16);
 }
 
-// Send an RPC call from the synthetic IOP (PFS.IRX) to the game's EE-side server 0x791.
-// The payload is written directly into the EE server buffer (cd->buf) learned from bind.
-void System::sif_iop_send_ee_call(u32 rpc_number, const std::vector<u8>& payload,
-                                  u32 recvbuf, u32 recv_size, u32 rmode) {
-    if (sif.pfs_buf && !payload.empty()) {
+// Send an RPC call from the synthetic IOP to an EE-side server bound earlier. The payload
+// is written directly into the EE server buffer (cd->buf) learned from bind.
+void System::sif_iop_send_ee_call(u32 cd, u32 sd, u32 buf, u32 rpc_number,
+                                  const std::vector<u8>& payload, u32 rmode) {
+    if (buf) {
         for (size_t i = 0; i < payload.size(); i++)
-            bus.write8(sif.pfs_buf + (u32)i, payload[i]);
+            bus.write8(buf + (u32)i, payload[i]);
     }
     u32 w[16] = {};
     w[0] = 0x40u | (((u32)payload.size() & 0xFFFFFFu) << 8);
-    w[1] = payload.empty() ? 0u : sif.pfs_buf;
+    w[1] = payload.empty() ? 0u : buf;
     w[2] = 0x8000000Au;    // SIF_CMD_RPC_CALL
     w[3] = 0;
     w[4] = 6;              // rec_id
     w[5] = sif.pfs_pkt;
     w[6] = sif.pfs_rpc_id++;
-    w[7] = sif.pfs_cd;
+    w[7] = cd;
     w[8] = rpc_number;
     w[9] = (u32)payload.size();
-    w[10] = recvbuf;
-    w[11] = recv_size;
     w[12] = rmode;
-    w[13] = sif.pfs_sd;
+    w[13] = sd;
     sif_iop_send_packet(w, 16);
 }
+
+// Opaque IOP address of SOUNDSYS.IRX's SifRpcClientData_t; only has to differ from pfs_cd.
+static constexpr u32 kSoundClient = 0x00018c40u;
 
 void System::sif_iop_pump() {
     // Retry binding the synthetic PFS client if the EE server was not registered yet.
@@ -637,7 +654,15 @@ void System::sif_iop_pump() {
             sif.pfs_retry--;
         } else if (sif.tx_queue.empty()) {
             sif.pfs_state = 2;
-            sif_iop_queue_ee_bind();
+            sif_iop_queue_ee_bind(0x791u, sif.pfs_cd);
+        }
+    }
+    if (sif.snd.state == 1) {
+        if (sif.snd.retry > 0) {
+            sif.snd.retry--;
+        } else if (sif.tx_queue.empty()) {
+            sif.snd.state = 2;
+            sif_iop_queue_ee_bind(0x1231u, kSoundClient);
         }
     }
     if (sif.tx_queue.empty() || !sif.ee_pktbuf) return;
@@ -675,7 +700,7 @@ void System::pfs_process_pending() {
         if (p.status == 0) {
             if (sif.pfs_state == 3 && sif.pfs_sd) {
                 // Mirrors PFS.IRX's rpc 0 notification to the EE-side audio server.
-                sif_iop_send_ee_call(0u, {}, 0, 0, 1);
+                sif_iop_send_ee_call(sif.pfs_cd, sif.pfs_sd, sif.pfs_buf, 0u, {}, 1);
             } else {
                 logf("[pfs] read completed but client not bound (state=%d sd=%08x)\n",
                      sif.pfs_state, sif.pfs_sd);
@@ -730,11 +755,625 @@ static u32 get_u32(const u8* p, u32 size, u32 off) {
     return (u32)p[off] | ((u32)p[off + 1] << 8) | ((u32)p[off + 2] << 16) | ((u32)p[off + 3] << 24);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Synthetic PADMAN (XPADMAN-compatible) RPC service and pad DMA buffers
+// ---------------------------------------------------------------------------------------------
+//
+// The new libpad interface binds SID 0x80000100 and sends command buffers (128 bytes, both
+// request and reply) over RPC 1. It then polls a 256-byte double buffer in EE RAM that the
+// IOP pad driver fills via SIF DMA once per vblank (struct pad_data_new x2).
+void System::pad_update_slot(int port, int slot) {
+    if (port < 0 || port >= 2 || slot < 0 || slot >= 4) return;
+    PadSlot& ps = pad.slots[port][slot];
+    if (!ps.area) return;
+
+    u8 buf[128] = {};
+    u16 pressed = pad.buttons;
+    u16 btns = (u16)~pressed;  // controller buttons are active-low
+    buf[0] = 0;                // ok / data[0] (padman writes 0)
+    buf[1] = ps.mode;          // controller id: 0x41 digital, 0x73 analog, 0x79 with pressure
+    buf[2] = (u8)(btns & 0xFF);
+    buf[3] = (u8)(btns >> 8);
+    buf[4] = pad.rx;
+    buf[5] = pad.ry;
+    buf[6] = pad.lx;
+    buf[7] = pad.ly;
+    // Pressure bytes: right, left, up, down, triangle, circle, cross, square, L1, R1, L2, R2.
+    static const u16 kPressureMask[12] = {
+        0x0020, 0x0080, 0x0010, 0x0040, 0x1000, 0x2000,
+        0x4000, 0x8000, 0x0400, 0x0800, 0x0100, 0x0200,
+    };
+    if (ps.mode == 0x79)
+        for (int i = 0; i < 12; i++) buf[8 + i] = (pressed & kPressureMask[i]) ? 0xFF : 0;
+
+    u32 f = ps.frame;
+    auto wr = [&buf](u32 off, u32 v) {
+        buf[off + 0] = (u8)(v & 0xFF);
+        buf[off + 1] = (u8)((v >> 8) & 0xFF);
+        buf[off + 2] = (u8)((v >> 16) & 0xFF);
+        buf[off + 3] = (u8)((v >> 24) & 0xFF);
+    };
+    wr(32, 0);                 // actDirData[0]
+    wr(36, 0);                 // actDirData[1]
+    wr(40, 0);                 // actAlignData[0]
+    wr(44, 0);                 // actAlignData[1]
+    wr(88, f);                 // frame
+    wr(92, 0);                 // findPadRetries
+    wr(96, 32);                // length (padButtonStatus size)
+    buf[100] = 2;              // modeConfig: mode table read, configuration supported
+    buf[101] = ps.mode;        // modeCurId
+    buf[102] = 3;              // model: DualShock 2 (scePadInfoPressMode needs >= 2)
+    buf[103] = 1;              // buttonDataReady
+    buf[104] = 2;              // nrOfModes
+    buf[105] = ps.mode != 0x41;  // modeCurOffs: index of the current mode in the table
+    buf[106] = 2;              // nrOfActuators
+    buf[107] = 0;              // numActComb
+    buf[108] = 0;              // val_c6
+    buf[109] = ps.mode != 0x41;  // mode: 0 digital, 1 analog
+    buf[110] = 3;              // lock
+    buf[111] = 0;              // actDirSize
+    buf[112] = 6;              // state: PAD_STATE_STABLE
+    buf[113] = 0;              // reqState: PAD_RSTAT_COMPLETE
+    buf[114] = 1;              // currentTask: polling (libpad refuses mode queries otherwise)
+    buf[115] = 0;              // runTask
+    buf[116] = 0;              // stat70bit
+    buf[121] = 0xFF;           // buttonMask, little-endian: 18 readable buttons/pressures
+    buf[122] = 0xFF;
+    buf[123] = 0x03;
+
+    // padman alternates halves: even stored frames go to the second half, odd to the first.
+    u32 off = (f & 1u) ? 0u : 128u;
+    for (u32 i = 0; i < 128; i++) bus.write8(ps.area + off + i, buf[i]);
+    ps.frame = f + 1;
+}
+
+void System::pad_update_all() {
+    for (int port = 0; port < 2; port++)
+        for (int slot = 0; slot < 4; slot++)
+            if (pad.slots[port][slot].area) pad_update_slot(port, slot);
+}
+
+u32 System::sif_pad_rpc(u32 sid, u32 rpc_number, const u8* send, u32 send_size,
+                        std::vector<u8>& reply) {
+    (void)sid;
+    if (rpc_number != 1u) {
+        logf("[pad] unhandled RPC number %u\n", rpc_number);
+        return 0;
+    }
+    std::vector<u8> out(128, 0);
+    u32 copy = std::min<u32>(send_size, 128u);
+    if (send) memcpy(out.data(), send, copy);
+    auto set = [&out](u32 idx, u32 v) {
+        out[idx * 4 + 0] = (u8)(v & 0xFF);
+        out[idx * 4 + 1] = (u8)((v >> 8) & 0xFF);
+        out[idx * 4 + 2] = (u8)((v >> 16) & 0xFF);
+        out[idx * 4 + 3] = (u8)((v >> 24) & 0xFF);
+    };
+    u32 cmd = get_u32(send, send_size, 0);
+    switch (cmd) {
+    case 0x01: {  // OPEN: data[1]=port, data[2]=slot, data[4]=padArea
+        u32 port = get_u32(send, send_size, 4);
+        u32 slot = get_u32(send, send_size, 8);
+        u32 area = get_u32(send, send_size, 16);
+        if (port < 2 && slot < 4 && area != 0) {
+            PadSlot& ps = pad.slots[port][slot];
+            ps.area = area;
+            ps.frame = 0;
+            ps.mode = 0x41;
+            pad_update_slot((int)port, (int)slot);
+            pad_update_slot((int)port, (int)slot);
+            set(3, 1);  // padPortOpen returns 1
+            set(5, 0x000B0000u + port * 0x1000u + slot * 0x100u);  // opaque IOP padBuf
+            logf("[pad] open port=%u slot=%u area=%08x -> 1\n", port, slot, area);
+        } else {
+            set(3, 0);
+            logf("[pad] open port=%u slot=%u area=%08x FAILED\n", port, slot, area);
+        }
+        break;
+    }
+    case 0x03: {  // INFO_ACT: result at data[5]
+        set(5, 0);
+        break;
+    }
+    case 0x04: {  // INFO_COMB: result at data[5]
+        set(5, 0);
+        break;
+    }
+    case 0x05: {  // INFO_MODE: data[3]=infoMode, data[4]=index, result at data[5]
+        u32 mode = get_u32(send, send_size, 12);
+        u32 index = get_u32(send, send_size, 16);
+        u32 port = get_u32(send, send_size, 4), slot = get_u32(send, send_size, 8);
+        u32 id = (port < 2 && slot < 4) ? pad.slots[port][slot].mode : 0;
+        u32 res = 0;
+        if (mode == 1) res = id;              // PAD_MODECURID
+        else if (mode == 2) res = id;         // PAD_MODECUREXID
+        else if (mode == 3) res = id != 0x41; // PAD_MODECUROFFS
+        else if (mode == 4) res = index == 0 ? 7 : (index == 1 ? 4 : 0);  // PAD_MODETABLE
+        set(5, res);
+        logf("[pad] info_mode mode=%u index=%u -> %08x\n", mode, index, res);
+        break;
+    }
+    case 0x06: {  // SET_MMODE: result at data[5]
+        u32 port = get_u32(send, send_size, 4), slot = get_u32(send, send_size, 8);
+        u32 offs = get_u32(send, send_size, 12);
+        if (port < 2 && slot < 4) pad.slots[port][slot].mode = offs == 1 ? 0x73 : 0x41;
+        set(5, 1);
+        logf("[pad] set_mainmode port=%u slot=%u mode=%u lock=%u -> 1\n",
+             port, slot, offs, get_u32(send, send_size, 16));
+        break;
+    }
+    case 0x07: {  // SET_ACTDIR: result at data[5]
+        set(5, 1);
+        break;
+    }
+    case 0x08: {  // SET_ACTALIGN: result at data[5]
+        set(5, 1);
+        logf("[pad] set_actalign port=%u slot=%u -> 1\n",
+             get_u32(send, send_size, 4), get_u32(send, send_size, 8));
+        break;
+    }
+    case 0x09: {  // GET_BTNMASK: result at data[3]
+        set(3, 0x3FFFF);
+        break;
+    }
+    case 0x0A: {  // SET_BTNINFO: data[3]=mask (0xFFF = pressure on, 0 = off), result at data[4]
+        u32 port = get_u32(send, send_size, 4), slot = get_u32(send, send_size, 8);
+        u32 mask = get_u32(send, send_size, 12);
+        if (port < 2 && slot < 4) pad.slots[port][slot].mode = mask ? 0x79 : 0x73;
+        set(4, 1);
+        logf("[pad] set_btninfo port=%u slot=%u mask=%03x -> 1\n", port, slot, mask);
+        break;
+    }
+    case 0x0B: {  // SET_VREF: result at data[7]
+        set(7, 1);
+        break;
+    }
+    case 0x0C: {  // GET_PORTMAX: result at data[3]
+        set(3, 2);
+        break;
+    }
+    case 0x0D: {  // GET_SLOTMAX: result at data[3]
+        set(3, 4);
+        break;
+    }
+    case 0x0E: {  // CLOSE: data[1]=port, data[2]=slot; result at data[3]
+        u32 port = get_u32(send, send_size, 4);
+        u32 slot = get_u32(send, send_size, 8);
+        if (port < 2 && slot < 4) pad.slots[port][slot] = PadSlot{};
+        set(3, 1);
+        logf("[pad] close port=%u slot=%u -> 1\n", port, slot);
+        break;
+    }
+    case 0x0F: {  // END: result at data[3]
+        set(3, 1);
+        break;
+    }
+    case 0x10: {  // INIT: result at data[3]
+        set(3, 1);
+        break;
+    }
+    case 0x12: {  // GET_MODVER: result at data[3]
+        set(3, pad.modver);
+        logf("[pad] get_modver -> %08x\n", pad.modver);
+        break;
+    }
+    default:
+        logf("[pad] unhandled command %08x\n", cmd);
+        set(3, 1);
+        break;
+    }
+    reply = std::move(out);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic MCSERV (XMCSERV-compatible) RPC service
+// ---------------------------------------------------------------------------------------------
+u32 System::sif_memcard_rpc(u32 rpc_number, const u8* send, u32 send_size,
+                            std::vector<u8>& reply) {
+    auto stat_reply = [&reply](s32 res) {
+        put_u32(reply, (u32)res);
+        put_u32(reply, 0x20Au);  // mcserv version (game's libmc requires >= 0x20A)
+        put_u32(reply, 0x20Eu);  // mcman version (game's libmc requires >= 0x20E)
+    };
+    switch (rpc_number) {
+    case 0xFE: {  // XMCSERV CMD_INIT
+        logf("[mc] init\n");
+        stat_reply(0);
+        return 1;
+    }
+    case 0x0A:  // XMCSERV FLUSH (new)
+    case 0x7A: {  // MCSERV FLUSH (old)
+        s32 fd = (s32)get_u32(send, send_size, 0);
+        s32 res = (fd < 0) ? -5 : 0;  // -5 = sceMcResDeniedPermit for invalid fd
+        logf("[mc] flush fd=%d -> %d\n", fd, res);
+        stat_reply(res);
+        return 1;
+    }
+    case 0x01: {  // XMCSERV GET_INFO (new): mcGetInfo2
+        u32 port = get_u32(send, send_size, 4);
+        u32 slot = get_u32(send, send_size, 8);
+        u32 f_size = get_u32(send, send_size, 12);   // format requested
+        u32 f_off = get_u32(send, send_size, 16);    // free clusters requested
+        u32 f_orig = get_u32(send, send_size, 20);   // type requested
+        u32 param = get_u32(send, send_size, 28);
+        bool present = sif.mc_present && port < 2 && slot < 4;
+        bool formatted = present && sif.mc_formatted;
+        s32 type = present ? 2 : 0;  // sceMcTypePS2
+        s32 free_cl = formatted ? (s32)sif.mc_free_clusters : 0;
+        if (param) {
+            for (u32 i = 0; i < 192; i++) bus.write8(param + i, 0);
+            if (f_orig > 0) bus.write32(param + 0, (u32)type);
+            if (f_off > 0) bus.write32(param + 4, (u32)free_cl);
+            if (f_size > 0) bus.write32(param + 144, formatted ? 1u : 0u);
+        }
+        s32 res = present ? 0 : -12;  // McDetectCard2: 0 on success
+        logf("[mc] getinfo2 port=%u slot=%u type=%d free=%d formatted=%d -> %d\n",
+             port, slot, type, free_cl, formatted ? 1 : 0, res);
+        stat_reply(res);
+        return 1;
+    }
+    case 0x78: {  // MCSERV GET_INFO (old)
+        u32 port = get_u32(send, send_size, 4);
+        u32 slot = get_u32(send, send_size, 8);
+        u32 f_size = get_u32(send, send_size, 12);   // type requested
+        u32 f_off = get_u32(send, send_size, 16);    // free requested
+        u32 param = get_u32(send, send_size, 28);
+        bool present = sif.mc_present && port < 2 && slot < 4;
+        bool formatted = present && sif.mc_formatted;
+        s32 type = present ? 2 : 0;
+        s32 free_cl = formatted ? (s32)sif.mc_free_clusters : 0;
+        if (param) {
+            for (u32 i = 0; i < 64; i++) bus.write8(param + i, 0);
+            if (f_size > 0) bus.write32(param + 0, (u32)type);
+            if (f_off > 0) bus.write32(param + 4, (u32)free_cl);
+        }
+        s32 res = present ? 0 : -12;
+        logf("[mc] getinfo port=%u slot=%u type=%d free=%d -> %d\n",
+             port, slot, type, free_cl, res);
+        stat_reply(res);
+        return 1;
+    }
+    // The synthetic card is formatted but empty and read-only: directory queries succeed on
+    // the root, every named file or directory is reported as missing.
+    case 0x0C:    // XMCSERV CHDIR
+    case 0x0D: {  // XMCSERV GET_DIR: result is the number of entries
+        // Request: port, slot, flags, maxent, EE table, name[1024].
+        std::string name;
+        for (u32 i = 20; send && i < send_size && send[i]; i++) name.push_back((char)send[i]);
+        const bool root = name.find_first_not_of("/.*?") == std::string::npos;
+        const s32 res = !sif.mc_present ? -10 : (root ? 0 : -4);  // -4 = no such entry
+        logf("[mc] %s \"%s\" -> %d\n", rpc_number == 0x0C ? "chdir" : "getdir", name.c_str(), res);
+        stat_reply(res);
+        return 1;
+    }
+    case 0x02:    // OPEN
+    case 0x0E:    // SET_INFO
+    case 0x0F:    // DELETE
+        logf("[mc] rpc=%u -> no such entry\n", rpc_number);
+        stat_reply(-4);
+        return 1;
+    default:
+        logf("[mc] unhandled rpc=%u send=%u -> denied\n", rpc_number, send_size);
+        stat_reply(-5);
+        return 1;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic SCREAM / 989snd sound driver (silent)
+// ---------------------------------------------------------------------------------------------
+//
+// SID 0x123456 takes sound commands; the replies are framed as { -1, result[n], -1 } and the
+// EE library spins until both markers have arrived. SID 0x123457 loads banks and answers with
+// the bare bank handle, where 0 is a failure and -1 means "still loading". RPC 0x32 is a
+// batch: u32 count, then count x { u16 command, u16 size, data } padded to 4 bytes. Any other
+// RPC number is a single command. No sound is produced, so every command returns 0
+// (for "play" that means "no voice was started").
+u32 System::sif_scream_rpc(u32 sid, u32 rpc_number, const u8* send, u32 send_size,
+                           std::vector<u8>& reply) {
+    if (sid == 0x00123457u) {
+        logf("[snd] load bank cmd=%02x size=%u\n", rpc_number, send_size);
+        put_u32(reply, 0x00100000u + ++sif.snd_banks * 0x10u);  // opaque handle
+        return 1;
+    }
+    u32 count = 1;
+    if (sid == 0x00123456u && rpc_number == 0x32u) {
+        count = std::min<u32>(get_u32(send, send_size, 0), 0x100u);  // EE queue limit
+        u32 off = 4;
+        for (u32 i = 0; i < count && off + 4 <= send_size; i++) {
+            const u32 head = get_u32(send, send_size, off);
+            const u32 size = head >> 16;
+            logf("[snd] batch cmd=%02x size=%u arg0=%08x\n", head & 0xFFFFu, size,
+                 size >= 4 ? get_u32(send, send_size, off + 4) : 0);
+            off += align_up(4 + size, 4);
+        }
+    } else {
+        logf("[snd] sid=%08x cmd=%02x size=%u\n", sid, rpc_number, send_size);
+    }
+    put_u32(reply, 0xFFFFFFFFu);
+    for (u32 i = 0; i < count; i++) put_u32(reply, 0);
+    put_u32(reply, 0xFFFFFFFFu);
+    return 1;
+}
+
+// SOUNDSYS.IRX (SID 0x1234): besides sound banks it forwards libsd calls for the movie player.
+// The player keeps a PCM ring in IOP memory filled just ahead of the SPU2 read position, so the
+// position has to advance at 48 kHz stereo for a movie to make progress.
+//   400 allocate ring {size, zero_size, ...} -> {ring, zeros}
+//   402 sceSdBlockTrans {channel, mode, address, size, start}
+//   404 sceSdBlockTransStatus -> current IOP address
+u32 System::sif_soundsys_rpc(u32 rpc_number, const u8* send, u32 send_size, std::vector<u8>& reply) {
+    constexpr u32 kRing = 0x00160000u;       // opaque to the EE, only compared and used as DMA target
+    constexpr u32 kModeStop = 2u, kModeMask = 3u, kModeLoop = 0x10u;
+    constexpr u64 kBytesPerVblank = 3203u;   // 48000 Hz * 4 bytes / 59.94 Hz
+    auto& sd = sif.sd_block;
+    switch (rpc_number) {
+        case 2:  // initialise; the module then connects to the game's status server
+            soundsys_reset();
+            sif.snd.state = 1;
+            sif.snd.retry = 0;
+            break;
+        case 11: soundsys_commands(send, send_size); break;
+        case 400:
+            put_u32(reply, kRing);
+            put_u32(reply, kRing + align_up(get_u32(send, send_size, 0), 64));
+            break;
+        case 402: {
+            const u32 mode = get_u32(send, send_size, 4);
+            if ((mode & kModeMask) == kModeStop && !(mode & kModeLoop)) {
+                sd.playing = false;
+            } else {
+                sd.base = get_u32(send, send_size, 8);
+                sd.size = get_u32(send, send_size, 12);
+                const u32 start = get_u32(send, send_size, 16);
+                sd.start = (mode & kModeMask) == 3u && start >= sd.base ? start - sd.base : 0;
+                sd.since = counter;
+                sd.playing = sd.size != 0;
+            }
+            put_u32(reply, 0);
+            break;
+        }
+        case 404: {
+            u32 pos = 0;
+            if (sd.playing)
+                pos = (u32)((sd.start + (counter - sd.since) * kBytesPerVblank / vblank_period) % sd.size) & ~63u;
+            put_u32(reply, sd.base + pos);
+            break;
+        }
+        default: break;  // zero-filled reply
+    }
+    while (reply.size() < 16) put_u32(reply, 0);
+    return 1;
+}
+
+// SOUNDSYS.IRX command packets and the tables it mirrors into the game. Only the cutscene
+// stream is modelled: the game does not start a cutscene until its audio channel reports
+// that enough data is buffered. No sound is produced.
+namespace {
+constexpr u32 kVoiceSize = 0x14, kChannelSize = 0x6c, kSlotSize = 0x28;
+constexpr u32 kVoiceCount = 48, kChannelCount = 19, kSlotCount = 4;
+constexpr u32 kStreamId = 0x1f40;             // fixed channel id of the cutscene stream
+constexpr u32 kStreamRing = 0xea600;          // IOP ring, read from disc in halves
+constexpr u32 kSpuRing = 0x7d00;
+constexpr u8 kChanFree = 0x01, kChanStream = 0x04, kChanLoading = 0x20;
+constexpr u8 kSlotFree = 0x01, kSlotLoading = 0x10;
+
+void tab16(std::vector<u8>& t, u32 o, u32 v) { t[o] = (u8)v; t[o + 1] = (u8)(v >> 8); }
+void tab32(std::vector<u8>& t, u32 o, u32 v) { tab16(t, o, v); tab16(t, o + 2, v >> 16); }
+u32 tabget16(const std::vector<u8>& t, u32 o) { return t[o] | (t[o + 1] << 8); }
+
+void reset_voice(std::vector<u8>& t, u32 i) {
+    const u32 o = i * kVoiceSize;
+    std::fill_n(t.begin() + o, kVoiceSize, (u8)0);
+    tab16(t, o + 0x00, 0xffff);
+    tab16(t, o + 0x02, 0xffff);
+    tab16(t, o + 0x0e, 0xffff);
+}
+void reset_channel(std::vector<u8>& t, u32 i) {
+    const u32 o = Sif::SoundSys::kChannels + i * kChannelSize;
+    std::fill_n(t.begin() + o, kChannelSize, (u8)0);
+    tab32(t, o, 0x00180000u + i * 0xc800u);
+    tab16(t, o + 0x10, 0xffff);
+    tab16(t, o + 0x12, 0xffff);
+    t[o + 0x62] = kChanFree;
+}
+void reset_slot(std::vector<u8>& t, u32 i) {
+    const u32 o = Sif::SoundSys::kSlots + i * kSlotSize;
+    std::fill_n(t.begin() + o, kSlotSize, (u8)0);
+    tab32(t, o, 0x5010u + i * kSpuRing);
+    tab32(t, o + 0x20, 0x5010u + i * kSpuRing);
+    tab16(t, o + 0x14, 0xffff);
+    t[o + 0x25] = kSlotFree;
+}
+// Command length in words including the opcode, 0 if the module does not know it.
+u32 soundsys_command_words(u32 op) {
+    switch (op) {
+        case 10: case 401: return 1;
+        case 8: case 13: case 21: case 103: case 104: case 203: case 204: case 208: case 501: return 2;
+        case 9: return 3;
+        case 601: return 4;
+        case 15: case 102: case 120: case 202: return 5;
+        case 14: return 7;
+        case 101: case 201: return 8;
+        case 205: return 10;
+        case 600: return 18;
+        case 100: case 200: return 19;
+        case 105: case 206: return 20;
+        case 207: return 21;
+        default: return 0;
+    }
+}
+}  // namespace
+
+// Size of a file in one of the IOP packs, 0 if none has it.
+u32 System::iop_pack_file_size(const std::string& path) {
+    std::string name = path;
+    for (char& c : name) c = c == '/' ? '\\' : (char)std::tolower((unsigned char)c);
+    name.erase(0, std::min(name.find_first_not_of('\\'), name.size()));
+    if (!file_range_loader) return 0;
+    for (const std::string& pack : sif.iop_packs) {
+        std::vector<u8> head;
+        if (!file_range_loader(pack, 0, 0x10000u, head)) continue;
+        for (const PfsPackEntry& e : pfs_pack_index(head))
+            if (e.name == name) return e.size;
+    }
+    return 0;
+}
+
+void System::soundsys_reset() {
+    auto& snd = sif.snd;
+    snd = {};
+    snd.table.assign(Sif::SoundSys::kTableSize, 0);
+    for (u32 i = 0; i < kVoiceCount; i++) reset_voice(snd.table, i);
+    for (u32 i = 0; i < kChannelCount; i++) reset_channel(snd.table, i);
+    for (u32 i = 0; i < kSlotCount; i++) reset_slot(snd.table, i);
+    tab32(snd.table, 0xc68, 0x00020000u);  // free IOP memory
+}
+
+void System::soundsys_stop_stream() {
+    auto& t = sif.snd.table;
+    for (u32 i = 0; i < kVoiceCount; i++)
+        if (tabget16(t, i * kVoiceSize) == kStreamId) reset_voice(t, i);
+    for (u32 i = 0; i < kSlotCount; i++)
+        if (tabget16(t, Sif::SoundSys::kSlots + i * kSlotSize + 0x16) == kStreamId) reset_slot(t, i);
+    if (tabget16(t, Sif::SoundSys::kChannels + 0x60) == kStreamId) reset_channel(t, 0);
+    sif.snd.playing = false;
+    sif.snd.load_wait = 0;
+}
+
+void System::soundsys_commands(const u8* send, u32 send_size) {
+    auto& snd = sif.snd;
+    if (snd.table.empty()) soundsys_reset();
+    auto& t = snd.table;
+    constexpr u32 ch = Sif::SoundSys::kChannels;
+    const u32 count = get_u32(send, send_size, 0);
+    u32 pos = 4;
+    for (u32 n = 0; n < count && pos + 4 <= send_size; n++) {
+        const u32 op = get_u32(send, send_size, pos);
+        const u32 words = soundsys_command_words(op);
+        const u32 a = get_u32(send, send_size, pos + 4);
+        if (op == 401 || op == 120) {
+            // Movie channels released / channel layout: nothing to track.
+        } else if (op == 600) {  // open cutscene stream: handle, name[64]
+            std::string name;
+            for (u32 i = 0; i < 64 && pos + 8 + i < send_size && send[pos + 8 + i]; i++)
+                name.push_back((char)send[pos + 8 + i]);
+            const u32 size = iop_pack_file_size(name);
+            logf("[snd] cutscene stream \"%s\": %u bytes%s\n", name.c_str(), size,
+                 size ? "" : " (not found)");
+            if (size > 16 && t[ch + 0x62] == kChanFree) {
+                const u32 body = size - 16;
+                snd.stream_bytes = size;
+                snd.load_wait = 6;
+                tab32(t, ch + 0x04, std::min(size, kStreamRing / 2));
+                tab32(t, ch + 0x08, size);
+                tab32(t, ch + 0x0c, kStreamRing);
+                for (u32 i = 0; i < name.size(); i++) t[ch + 0x20 + i] = (u8)name[i];
+                tab16(t, ch + 0x60, kStreamId);
+                t[ch + 0x62] = kChanStream | kChanLoading;
+                t[ch + 0x63] = 3;
+                tab32(t, ch + 0x64, body / 32000 * 32000 + 16);
+                tab32(t, ch + 0x68, body % 32000 / 2);
+            }
+        } else if (op == 601) {  // prepare the two voices: handle, pitch, volume
+            u32 slot[2], voice[2], ns = 0, nv = 0;
+            for (u32 i = 0; i < kSlotCount && ns < 2; i++)
+                if (t[Sif::SoundSys::kSlots + i * kSlotSize + 0x25] == kSlotFree) slot[ns++] = i;
+            for (u32 i = 0; i < kVoiceCount && nv < 2; i++) {
+                const u32 v = (0x2d + i) % kVoiceCount;
+                if (t[v * kVoiceSize + 0x10] == 0) voice[nv++] = v;
+            }
+            if (tabget16(t, ch + 0x60) == kStreamId && ns == 2 && nv == 2) {
+                const u32 pitch = get_u32(send, send_size, pos + 8);
+                const u32 volume = get_u32(send, send_size, pos + 12);
+                for (u32 i = 0; i < 2; i++) {
+                    const u32 s = Sif::SoundSys::kSlots + slot[i] * kSlotSize, v = voice[i] * kVoiceSize;
+                    tab32(t, s + 0x08, i ? 16000 : 16);
+                    tab32(t, s + 0x0c, snd.stream_bytes);
+                    tab32(t, s + 0x10, kSpuRing);
+                    tab16(t, s + 0x14, 0);
+                    tab16(t, s + 0x16, kStreamId);
+                    t[s + 0x24] = (u8)voice[i];
+                    t[s + 0x25] = 0x44 | kSlotLoading;
+                    tab16(t, v + 0x00, kStreamId);
+                    tab16(t, v + 0x02, a);
+                    tab16(t, v + 0x04, i ? 0 : volume);
+                    tab16(t, v + 0x06, i ? volume : 0);
+                    tab16(t, v + 0x08, pitch);
+                    tab16(t, v + 0x0e, slot[i]);
+                    t[v + 0x10] = 5;
+                    t[v + 0x11] = 1;
+                    tab16(t, ch + 0x10 + i * 2, slot[i]);
+                }
+                snd.load_wait = 2;
+                // Two interleaved mono ADPCM channels, 28 samples per 16-byte block.
+                const u64 samples = (u64)(snd.stream_bytes - 16) / 32 * 28;
+                snd.play_length = samples * 4096 * 60 / (48000ull * std::max(pitch, 1u)) + 1;
+            }
+        } else if (op == 208) {  // key on
+            for (u32 i = 0; i < kVoiceCount; i++) {
+                const u32 v = i * kVoiceSize;
+                if (tabget16(t, v + 0x02) != (a & 0xffff) || tabget16(t, v) != kStreamId) continue;
+                t[v + 0x10] = (t[v + 0x10] & ~1u) | 2;
+                if (!snd.playing) snd.play_vblanks = 0;
+                snd.playing = true;
+            }
+        } else if (op == 21 || op == 104 || op == 204) {  // stop channel by id
+            if ((a & 0xffff) == kStreamId) soundsys_stop_stream();
+        } else {
+            logf("[snd] command %u ignored (arg %08x)\n", op, a);
+        }
+        if (!words) break;
+        pos += words * 4;
+    }
+    snd.send_table = true;
+}
+
+void System::soundsys_vblank() {
+    auto& snd = sif.snd;
+    if (snd.table.empty()) return;
+    auto& t = snd.table;
+    constexpr u32 ch = Sif::SoundSys::kChannels;
+    if (snd.load_wait > 0 && --snd.load_wait == 0) {
+        t[ch + 0x62] &= (u8)~kChanLoading;
+        for (u32 i = 0; i < kSlotCount; i++) {
+            const u32 s = Sif::SoundSys::kSlots + i * kSlotSize;
+            if (tabget16(t, s + 0x16) != kStreamId) continue;
+            t[s + 0x25] &= (u8)~kSlotLoading;
+            tab32(t, s + 0x18, kSpuRing);
+        }
+    }
+    if (snd.playing) {
+        if (++snd.play_vblanks >= snd.play_length) {
+            soundsys_stop_stream();
+        } else {
+            const u64 played = (u64)snd.stream_bytes * snd.play_vblanks / snd.play_length;
+            tab32(t, ch + 0x04, (u32)std::min<u64>(snd.stream_bytes, played + kStreamRing / 2));
+        }
+    }
+    // Delivered from here and not from the RPC itself: the game clears its "answer received"
+    // flag only after the send returns.
+    if (snd.send_table && snd.state == 3) {
+        snd.send_table = false;
+        sif_iop_send_ee_call(kSoundClient, snd.sd, snd.buf, 10u, t, 1);
+    }
+}
+
 // Minimal synthetic IOP RPC server responses. Filled in per service as games need them.
 u32 System::sif_iop_rpc_call(u32 sid, u32 rpc_number, const u8* send, u32 send_size,
                              std::vector<u8>& reply) {
     reply.clear();
     logf("[sif] RPC call sid=%08x rpc=%u send=%u bytes\n", sid, rpc_number, send_size);
+    if (sid == 0x80000100u || sid == 0x80000101u) {
+        return sif_pad_rpc(sid, rpc_number, send, send_size, reply);
+    }
+    if (sid == 0x80000400u || sid == 0x80000480u) {
+        return sif_memcard_rpc(rpc_number, send, send_size, reply);
+    }
+    if (sid == 0x00123456u || sid == 0x00123457u) {
+        return sif_scream_rpc(sid, rpc_number, send, send_size, reply);
+    }
     if (send && send_size) {
         std::string hex;
         for (u32 i = 0; i < send_size && i < 64; i++) {
@@ -743,6 +1382,9 @@ u32 System::sif_iop_rpc_call(u32 sid, u32 rpc_number, const u8* send, u32 send_s
             hex += b;
         }
         logf("[sif]   payload: %s\n", hex.c_str());
+    }
+    if (sid == 0x00001234u && (rpc_number == 2u || rpc_number == 11u || (rpc_number >= 400u && rpc_number <= 405u))) {
+        return sif_soundsys_rpc(rpc_number, send, send_size, reply);
     }
     if (sid == 0x80000006u && rpc_number == 255u) {
         // IOP firmware version as four ASCII characters ("2800" = IOPRP280.IMG).
@@ -769,6 +1411,16 @@ u32 System::sif_iop_rpc_call(u32 sid, u32 rpc_number, const u8* send, u32 send_s
             put_u32(reply, 1u);
             return 1;
         }
+    }
+    if (sid == 0x00000791u && rpc_number == 3u) {
+        // PFS.IRX "open IOP pack": "cdrom0:\\NAME.PAK;1".
+        std::string p;
+        for (u32 i = 0; send && i < send_size && i < 0x60u && send[i]; i++) p.push_back((char)send[i]);
+        if (const size_t c = p.find(':'); c != std::string::npos) p.erase(0, c + 1);
+        logf("[pfs] IOP pack opened \"%s\"\n", p.c_str());
+        if (std::find(sif.iop_packs.begin(), sif.iop_packs.end(), p) == sif.iop_packs.end())
+            sif.iop_packs.push_back(p);
+        return 1u;
     }
     if (sid == 0x00000791u && rpc_number == 4u) {
         // PFS.IRX "open EE pack": the path names the pack file that the game will later
@@ -992,11 +1644,16 @@ void System::sif_iop_receive(u32 src, u32 dst, u32 size, u32 attr) {
                 // (64-byte send buffer, no reply) to the game's EE callback server.
                 std::vector<u8> payload(0x40, 0);
                 payload[0] = 0x6a; payload[4] = 0x6b; payload[8] = 0x6c;
-                sif_iop_send_ee_call(11u, payload, 0, 0, 1);
+                sif_iop_send_ee_call(sif.pfs_cd, sif.pfs_sd, sif.pfs_buf, 11u, payload, 1);
             } else {
                 sif.pfs_state = 1;
                 sif.pfs_retry = 16;
             }
+        } else if (req_cid == 0x80000009u && req[7] == kSoundClient) {
+            sif.snd.state = req[9] ? 3 : 1;
+            sif.snd.retry = 16;
+            sif.snd.sd = req[9];
+            sif.snd.buf = req[10];
         }
     } else if (cid == 0x80000003u) {  // SIF_CMD_RESET_CMD (SifIopReset)
         // SifCmdResetData_t: header(16), arglen, mode, arg[arglen]
@@ -1015,6 +1672,8 @@ void System::sif_iop_receive(u32 src, u32 dst, u32 size, u32 attr) {
         sif.pfs_retry = 0;
         sif.pfs_pending.clear();
         sif.pfs_pack_path.clear();
+        sif.iop_packs.clear();
+        sif.snd = {};
         sif.ee_pktbuf = 0;
         sif.iop_reset_pending = true;
     } else {

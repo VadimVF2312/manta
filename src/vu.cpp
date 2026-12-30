@@ -602,31 +602,26 @@ void VuMicro::do_rsqrt(u32 fs, u32 ft, u32 fsf, u32 ftf) {
 
 void VuMicro::do_xgkick(u32 is) {
     u32 addr = (v.vi[is] & 0x3FFu) * 16u;
-    // Read the tag first to know the packet size.
-    u64 tag_lo = rd64_wrap(addr);
-    u32 nloop = (u32)(tag_lo & 0x7FFFu);
-    u32 flg = (u32)((tag_lo >> 58) & 7u);
-    u32 nreg = (u32)((tag_lo >> 61) & 7u);
-    if (nreg == 0) nreg = 16;
-    u64 data_qw = 0;
-    if (nloop == 0) {
-        data_qw = 0;
-    } else if (flg == 0) {
-        data_qw = (u64)nloop * nreg * 2;             // PACKED: nloop*nreg quadwords
-    } else if (flg == 1) {
-        u64 dw = (u64)nloop * nreg;                  // REGLIST: nloop*nreg doublewords
-        data_qw = (dw + 1) & ~1ull;
-    } else if (flg == 2 || flg == 3) {
-        data_qw = (u64)nloop * 2;                    // IMAGE: nloop quadwords
-    } else {
-        data_qw = (u64)nloop * nreg * 2;
-    }
-    u64 total_qw = 2 + data_qw;
-    if (total_qw > 262144) total_qw = 262144;        // guard against corrupt tags
     if (unit == 1) v.vpu_stat |= (1u << 12);
-    for (u64 i = 0; i < total_qw; i++) {
-        s.gif_push_qword(rd64_wrap(addr));
-        addr = (addr + 8) & 0x3FFFu;
+    // Primitives follow each other until one has EOP set. The packet cannot be longer than the
+    // 16 KB data memory, which also bounds a corrupt tag.
+    u32 left = 0x4000u / 8u;
+    for (bool eop = false; !eop && left >= 2;) {
+        const u64 tag = rd64_wrap(addr);
+        const u32 nloop = (u32)(tag & 0x7FFFu);
+        const u32 flg = (u32)((tag >> 58) & 3u);
+        u32 nreg = (u32)((tag >> 60) & 15u);
+        if (nreg == 0) nreg = 16;
+        eop = ((tag >> 15) & 1u) != 0;
+        u32 dwords = nloop * 2u;                             // IMAGE: nloop quadwords
+        if (flg == 0) dwords = nloop * nreg * 2u;            // PACKED: a quadword per register
+        else if (flg == 1) dwords = (nloop * nreg + 1u) & ~1u;  // REGLIST: a doubleword each
+        dwords = std::min(dwords + 2u, left);
+        left -= dwords;
+        for (u32 i = 0; i < dwords; i++) {
+            s.gif_push_qword(rd64_wrap(addr));
+            addr = (addr + 8) & 0x3FFFu;
+        }
     }
     if (unit == 1) v.vpu_stat &= ~(1u << 12);
 }

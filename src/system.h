@@ -74,6 +74,25 @@ struct Gif {
     u32 fifo_n = 0;
 };
 
+struct Ipu {
+    u32 ctrl = 0, cmd = 0, cmd_data = 0, th = 0;
+    bool busy = false, started = false, pumping = false;
+    std::vector<u8> in, out;    // input bitstream and decoded output, whole quadwords
+    size_t pos = 0;             // bit position in `in`
+    size_t out_pos = 0;
+    u8 iq[64]{}, niq[64]{};     // quantiser matrices in raster order
+    u16 vq[16]{};
+    // Decoder state that a command starved of input has to roll back.
+    struct State {
+        int dc[3]{};
+        int qscale = 0;
+        u32 count = 0;          // CSC / PACK macroblocks done
+        bool in_slice = false, need_mb = true;
+    } st, saved;
+    size_t saved_pos = 0;
+    u64 commands = 0;
+};
+
 struct Gs {
     // privileged registers (0x12000000)
     u64 pmode = 0, smode1 = 0, smode2 = 0, srfsh = 0, synch1 = 0, synch2 = 0, syncv = 0;
@@ -82,8 +101,8 @@ struct Gs {
     u64 csr = 0, imr = 0, busdir = 0, siglblid = 0;
     // Internal registers (full 64-bit storage; see ps2tek GS register list)
     u64 frame[2]{}, zbuf[2]{}, xyoffset[2]{}, tex0[2]{}, tex1[2]{}, tex2[2]{}, clamp[2]{};
-    u64 alpha[2]{}, scissor[2]{}, test[2]{}, fba[2]{}, fogcol[2]{}, miptbp1[2]{}, miptbp2[2]{};
-    u64 texclut = 0, texa = 0, fog = 0, dthe = 0, colclamp = 0, pabe = 0, dimx = 0, scanmsk = 0;
+    u64 alpha[2]{}, scissor[2]{}, test[2]{}, fba[2]{}, miptbp1[2]{}, miptbp2[2]{};
+    u64 texclut = 0, fogcol = 0, texa = 0, fog = 0, dthe = 0, colclamp = 0, pabe = 0, dimx = 0, scanmsk = 0;
     u64 prmodecont = 0, prmode = 0, texflush = 0;
     u64 prim = 0, rgbaq = 0, st = 0, uv = 0, xyzf2 = 0, xyzf3 = 0, xyz2 = 0, xyz3 = 0;
     u64 bitbltbuf = 0, trxpos = 0, trxreg = 0, trxdir = 0, hwreg = 0;
@@ -102,7 +121,7 @@ struct Gs {
     int vtx_count = 0;
     int prim_count = 0;
     // VRAM and output
-    u8* vram = nullptr;         // 4 MB, linearly addressed in our model
+    u8* vram = nullptr;         // 4 MB in the native page/block layout
     std::vector<u32> out;       // presentation buffer, packed 0x00RRGGBB per pixel
     int out_w = 0, out_h = 0;
     bool frame_dirty = true;
@@ -112,9 +131,11 @@ struct Gs {
     // GIF -> VRAM transfer cursor
     bool trx_active = false;
     u32 trx_px = 0, trx_py = 0, trx_w = 0, trx_h = 0, trx_dx = 0, trx_dy = 0;
-    u32 trx_done = 0, trx_total = 0, trx_psm = 0;
-    u8  trx_qbuf[16]{};
-    u32 trx_qhave = 0;
+    u64 trx_acc = 0;            // partially received pixel bits
+    u32 trx_bits = 0;
+    // On-chip palette buffer: 32-bit entries keep their upper halves at +256.
+    u16 clut[512]{};
+    u32 clut_cbp[2]{};
 };
 
 struct Sif {
@@ -156,9 +177,51 @@ struct Sif {
     // whose path is not a disc file ("bigfiles\...") are slices of this pack, addressed in
     // 2048-byte blocks by the request's start-block field.
     std::string pfs_pack_path;
+    // PCM ring of the movie player: an SPU2 block transfer that loops over IOP memory.
+    struct SdBlock { u32 base = 0, size = 0, start = 0; bool playing = false; u64 since = 0; } sd_block;
+    // SOUNDSYS.IRX mirrors its voice/channel/slot tables into the game after every command
+    // packet: 48 voices * 0x14, 19 channels * 0x6c, 4 SPU slots * 0x28, tick and free memory.
+    // IOP packs opened through PFS rpc 3 (cutscene audio, banks, dialogue, music).
+    std::vector<std::string> iop_packs;
+    u32 snd_banks = 0;  // sound bank handles given out so far
+    struct SoundSys {
+        static constexpr u32 kTableSize = 0x1140;
+        static constexpr u32 kChannels = 0x3c0, kSlots = 0xbc4;
+        std::vector<u8> table;
+        // Client of the game's status server, SID 0x1231. Same states as pfs_state.
+        int state = 0, retry = 0;
+        u32 sd = 0, buf = 0;
+        bool send_table = false;
+        // Cutscene stream (always channel 0).
+        u32 stream_bytes = 0;
+        int load_wait = 0;      // vblanks until the current disc/SPU transfer completes
+        bool playing = false;
+        u64 play_vblanks = 0, play_length = 0;
+    } snd;
+    // Synthetic XMCSERV/XMCMAN memory card state. The card is present and formatted so
+    // games do not stop at the "insert a memory card" dialog.
+    bool mc_present = true;
+    bool mc_formatted = true;
+    u32 mc_free_clusters = 8000;
     // An IOP reset command was received; the synthetic IOP finishes booting on the next
     // SMFLAG poll (the EE polls SMFLAG BOOTEND via SifIopSync right after SifIopReset).
     bool iop_reset_pending = false;
+};
+
+// Synthetic PADMAN/XPADMAN state. Each opened port/slot owns a 256-byte double buffer in
+// EE RAM that we refresh once per vblank, mirroring the DMA updates of real padman.
+struct PadSlot {
+    u32 area = 0;       // EE address of struct pad_data_new[2] (0 = closed)
+    u32 frame = 0;      // next frame number written to the buffer
+    // Controller id reported to the game. A real pad powers up digital; the game then asks for
+    // analog mode and, on a DualShock 2, for the pressure-sensitive report.
+    u8 mode = 0x41;     // 0x41 digital, 0x73 analog, 0x79 analog + pressure
+};
+struct GuestPadState {  // not "PadState": libnx owns that name
+    PadSlot slots[2][4];
+    u16 buttons = 0;    // active-high pressed buttons using the PAD_* bit layout
+    u8 rx = 0x80, ry = 0x80, lx = 0x80, ly = 0x80;
+    u32 modver = 0x0306;
 };
 
 // EE kernel thread status values (guest-visible THS_* values)
@@ -234,8 +297,10 @@ struct System {
     // VIF / GIF / GS / SIF
     Vif vif[2];
     Gif gif;
+    Ipu ipu;
     Gs gs;
     Sif sif;
+    GuestPadState pad;
 
     // Kernel / HLE
     KernelConfig kcfg;
@@ -273,7 +338,7 @@ struct System {
     u64 cpu_timer = 0;
     u32 sif_dma_id = 1;
     u64 next_vblank = 0;
-    u64 vblank_period = 400000;
+    u64 vblank_period = 2460060;  // 147.456 MHz bus clock / 59.94 Hz
     u32 slice_budget = 0x4000;
     std::string kput_buf;
     std::string log;
@@ -315,6 +380,16 @@ struct System {
     void dmac_write(u32 off, u32 v);
     void dmac_run_channel(int ch);
     void dmac_finish(int ch);
+
+    // ---- IPU ----
+    u32 ipu_read(u32 off);
+    void ipu_write(u32 off, u32 v);
+    void ipu_pump();
+    void ipu_in_append(u64 lo, u64 hi);
+    void ipu_out_append(const u8* data, u32 bytes);
+    bool ipu_out_pop(u64& lo, u64& hi);
+    bool ipu_dma_pull(u64& lo, u64& hi);  // next quadword from DMA channel 4 (implemented in dmac.cpp)
+    void ipu_dma_drain();                 // output FIFO -> DMA channel 3
 
     // ---- VIF ----
     void vif_push32(int idx, u32 w);
@@ -398,9 +473,23 @@ struct System {
     void sif_raise_dmac5();
     void sif_iop_pump();
     void pfs_process_pending();
-    void sif_iop_queue_ee_bind();
-    void sif_iop_send_ee_call(u32 rpc_number, const std::vector<u8>& payload,
-                              u32 recvbuf, u32 recv_size, u32 rmode);
+    void sif_iop_queue_ee_bind(u32 sid, u32 cd);
+    void sif_iop_send_ee_call(u32 cd, u32 sd, u32 buf, u32 rpc_number,
+                              const std::vector<u8>& payload, u32 rmode);
+    u32  sif_pad_rpc(u32 sid, u32 rpc_number, const u8* send, u32 send_size,
+                     std::vector<u8>& reply);
+    u32  sif_memcard_rpc(u32 rpc_number, const u8* send, u32 send_size,
+                         std::vector<u8>& reply);
+    u32  sif_soundsys_rpc(u32 rpc_number, const u8* send, u32 send_size, std::vector<u8>& reply);
+    u32  iop_pack_file_size(const std::string& path);
+    void soundsys_reset();
+    void soundsys_commands(const u8* send, u32 send_size);
+    void soundsys_stop_stream();
+    void soundsys_vblank();
+    u32  sif_scream_rpc(u32 sid, u32 rpc_number, const u8* send, u32 send_size,
+                        std::vector<u8>& reply);
+    void pad_update_slot(int port, int slot);
+    void pad_update_all();
 
     // debug
     void dump_threads();

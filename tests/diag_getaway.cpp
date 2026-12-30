@@ -27,6 +27,40 @@ static void write_guest_argv(System& sys, const std::vector<std::string>& args, 
 
 static FILE* g_stream_log = nullptr;
 
+struct PadScriptEvent { u64 from = 0, to = 0; u16 mask = 0; };
+static std::vector<PadScriptEvent> g_pad_script;
+
+static void parse_pad_script() {
+    const char* env = std::getenv("MANTA_PAD_SCRIPT");
+    if (!env || !*env) env = "250-260:4000";  // default diagnostic: tap Cross
+    std::string s(env);
+    size_t pos = 0;
+    while (pos < s.size()) {
+        size_t semi = s.find(';', pos);
+        std::string item = s.substr(pos, semi == std::string::npos ? std::string::npos : semi - pos);
+        pos = (semi == std::string::npos) ? s.size() : semi + 1;
+        if (item.empty()) continue;
+        size_t colon = item.find(':');
+        if (colon == std::string::npos) continue;
+        std::string range = item.substr(0, colon), mask = item.substr(colon + 1);
+        PadScriptEvent ev;
+        size_t dash = range.find('-');
+        ev.from = (u64)strtoull(range.substr(0, dash).c_str(), nullptr, 10);
+        ev.to = (dash == std::string::npos) ? ev.from : (u64)strtoull(range.substr(dash + 1).c_str(), nullptr, 10);
+        ev.mask = (u16)strtoul(mask.c_str(), nullptr, 16);
+        g_pad_script.push_back(ev);
+    }
+}
+
+static void apply_pad_script(System& sys) {
+    u16 btns = 0;
+    u64 f = sys.gs.frame_count;
+    for (const auto& ev : g_pad_script) {
+        if (f >= ev.from && f <= ev.to) btns |= ev.mask;
+    }
+    sys.pad.buttons = btns;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { std::printf("usage: diag_getaway <iso> [max_slices]\n"); return 2; }
     auto sys_holder = std::make_unique<System>();
@@ -119,8 +153,11 @@ int main(int argc, char** argv) {
     if (argc > 4 && std::string(argv[3]) == "stopframe") {
         u64 target = (u64)atoll(argv[4]);
         long stop_max = atol(argv[2]);
-        for (long s = 0; s < stop_max && !sys.exit_requested && !sys.halt_cpu && sys.gs.frame_count < target; s++)
+        parse_pad_script();
+        for (long s = 0; s < stop_max && !sys.exit_requested && !sys.halt_cpu && sys.gs.frame_count < target; s++) {
+            apply_pad_script(sys);
             sys.run_slice();
+        }
         sys.gs_present();
         size_t nz = 0, colored = 0;
         for (u32 px : sys.gs.out) { if (px) nz++; if ((px & 0xFF) || ((px >> 8) & 0xFF)) colored++; }
@@ -138,6 +175,12 @@ int main(int argc, char** argv) {
             if (FILE* vf = std::fopen(argv[5], "wb")) {
                 std::fwrite(sys.gs.vram, 1, kGsVramSize, vf);
                 std::fclose(vf);
+            }
+        }
+        if (argc > 6) {
+            if (FILE* rf = std::fopen(argv[6], "wb")) {
+                std::fwrite(sys.bus.ram, 1, kRamSize, rf);
+                std::fclose(rf);
             }
         }
         return 0;
@@ -442,7 +485,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     u64 last_frame = 0;
+    parse_pad_script();
     for (long s = 0; s < max_slices && !sys.exit_requested && !sys.halt_cpu; s++) {
+        apply_pad_script(sys);
         sys.run_slice();
         if ((s % 500) == 0 || sys.gs.frame_count != last_frame) {
             if (sys.gs.frame_count != last_frame || (s % 2000) == 0) {

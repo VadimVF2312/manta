@@ -26,6 +26,7 @@
 #include "../src/loader/iso.h"
 #include "../src/ee/cpu.h"
 #include "../src/version.h"
+#include "../src/frontend.h"
 #include "font8x8.h"
 
 // ---------------------------------------------------------------------------------------------
@@ -98,6 +99,28 @@ constexpr int kRowH = 42;
 constexpr int kVisibleRows = 10;
 
 Framebuffer g_fb;
+int g_fb_w = kFbW, g_fb_h = kFbH;  // current framebuffer size (the menu always uses 1280x720)
+
+constexpr const char* kSettingsPath = "sdmc:/manta/settings.ini";
+frontend::Settings g_settings;
+frontend::Scaler g_scaler;
+int g_fps = 0;
+
+bool open_framebuffer(int w, int h) {
+    if (R_FAILED(framebufferCreate(&g_fb, nwindowGetDefault(), (u32)w, (u32)h, PIXEL_FORMAT_RGBA_8888, 2))) return false;
+    framebufferMakeLinear(&g_fb);
+    g_fb_w = w;
+    g_fb_h = h;
+    return true;
+}
+
+// Falls back to the previous size if the new one is not available.
+bool resize_framebuffer(int w, int h) {
+    if (w == g_fb_w && h == g_fb_h) return true;
+    const int old_w = g_fb_w, old_h = g_fb_h;
+    framebufferClose(&g_fb);
+    return open_framebuffer(w, h) || open_framebuffer(old_w, old_h);
+}
 
 inline u32 rgba(u32 r, u32 g, u32 b, u32 a = 0xFF) {
     return r | (g << 8) | (b << 16) | (a << 24);
@@ -354,41 +377,57 @@ void present_frame(System& sys) {
     u32* fb = (u32*)framebufferBegin(&g_fb, &stride_bytes);
     if (!fb) return;
     u32 stride = stride_bytes / 4;
-    std::fill(fb, fb + (size_t)stride * kFbH, rgba(0, 0, 0));
+    std::fill(fb, fb + (size_t)stride * g_fb_h, rgba(0, 0, 0));
 
-    const int ow = sys.gs.out_w, oh = sys.gs.out_h;
-    if (ow > 0 && oh > 0 && sys.gs.out.size() >= (size_t)ow * oh) {
-        int dw = kFbW;
-        int dh = (int)((s64)kFbW * oh / ow);
-        if (dh > kFbH) {
-            dh = kFbH;
-            dw = (int)((s64)kFbH * ow / oh);
-        }
-        if (dw < 1) dw = 1;
-        if (dh < 1) dh = 1;
-        if (dw > kFbW) dw = kFbW;
-        if (dh > kFbH) dh = kFbH;
-        const int ox = (kFbW - dw) / 2, oy = (kFbH - dh) / 2;
-
-        static u16 xmap[kFbW];
-        for (int x = 0; x < dw; x++) xmap[x] = (u16)((s64)x * ow / dw);
-        for (int y = 0; y < dh; y++) {
-            int sy = (int)((s64)y * oh / dh);
-            const u32* src = sys.gs.out.data() + (size_t)sy * ow;
-            u32* dst = fb + (size_t)(oy + y) * stride + ox;
-            for (int x = 0; x < dw; x++) {
-                // gs.out is 0x00RRGGBB; the Switch framebuffer is RGBA_8888 (R in byte 0).
-                u32 c = src[xmap[x]];
-                dst[x] = ((c >> 16) & 0xFFu) | (c & 0xFF00u) | ((c & 0xFFu) << 16) | 0xFF000000u;
-            }
-        }
+    const Gs& gs = sys.gs;
+    if (gs.out_w > 0 && gs.out_h > 0 && gs.out.size() >= (size_t)gs.out_w * gs.out_h) {
+        const frontend::Rect r = frontend::fit_picture(g_fb_w, g_fb_h, g_settings.aspect);
+        g_scaler.run(gs.out.data(), gs.out_w, gs.out_h, fb + (size_t)r.y * stride + r.x, stride, r.w, r.h,
+                     g_settings.filter, true);
     }
+    if (g_settings.show_fps) draw_text(fb, stride, 8, 8, strf("%d fps", g_fps), kColGreen, 2);
     framebufferEnd(&g_fb);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Running a guest program
 // ---------------------------------------------------------------------------------------------
+// Face buttons: by position B (bottom) is Cross; by letter A is Cross.
+void update_guest_pad(System& sys, const PadState* pad) {
+    static const struct { u64 host; u16 guest; } kMap[] = {
+        {HidNpadButton_Minus, 0x0001}, {HidNpadButton_StickL, 0x0002},
+        {HidNpadButton_StickR, 0x0004}, {HidNpadButton_Plus, 0x0008},
+        {HidNpadButton_Up, 0x0010},    {HidNpadButton_Right, 0x0020},
+        {HidNpadButton_Down, 0x0040},  {HidNpadButton_Left, 0x0080},
+        {HidNpadButton_ZL, 0x0100},    {HidNpadButton_ZR, 0x0200},
+        {HidNpadButton_L, 0x0400},     {HidNpadButton_R, 0x0800},
+        {HidNpadButton_X, 0x1000},     {HidNpadButton_A, 0x2000},
+        {HidNpadButton_B, 0x4000},     {HidNpadButton_Y, 0x8000},
+    };
+    u64 held = padGetButtons(pad);
+    if (g_settings.layout == frontend::kLayoutLetters) {
+        const u64 face = HidNpadButton_A | HidNpadButton_B | HidNpadButton_X | HidNpadButton_Y;
+        u64 swapped = held & ~face;
+        if (held & HidNpadButton_A) swapped |= HidNpadButton_B;
+        if (held & HidNpadButton_B) swapped |= HidNpadButton_A;
+        if (held & HidNpadButton_X) swapped |= HidNpadButton_Y;
+        if (held & HidNpadButton_Y) swapped |= HidNpadButton_X;
+        held = swapped;
+    }
+    u16 buttons = 0;
+    for (const auto& m : kMap)
+        if (held & m.host) buttons |= m.guest;
+    sys.pad.buttons = buttons;
+
+    // libnx sticks are -32767..32767 with +Y up; the DualShock is 0..255 with +Y down.
+    auto axis = [](s32 v) { return (u8)std::clamp((v + 32768) >> 8, 0, 255); };
+    const HidAnalogStickState l = padGetStickPos(pad, 0), r = padGetStickPos(pad, 1);
+    sys.pad.lx = axis(l.x);
+    sys.pad.ly = axis(-l.y);
+    sys.pad.rx = axis(r.x);
+    sys.pad.ry = axis(-r.y);
+}
+
 void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb, std::string& status_out) {
     auto sys_holder = std::make_unique<System>();
     System& sys = *sys_holder;
@@ -456,22 +495,44 @@ void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb
 
     const u64 t0 = svcGetSystemTick();
     u64 last_frame = ~0ull;
+    u64 next_log_tick = t0;
     bool user_stop = false;
+    u64 fps_tick = t0;
+    int fps_frames = 0;
+    g_fps = 0;
     while (true) {
         if (!applet_check()) { user_stop = true; break; }
         padUpdate(pad);
-        if (padGetButtonsDown(pad) & HidNpadButton_Plus) { user_stop = true; break; }
+        // Plus alone is the guest START button; Plus + Minus returns to the menu.
+        const u64 quit = HidNpadButton_Plus | HidNpadButton_Minus;
+        if ((padGetButtons(pad) & quit) == quit) { user_stop = true; break; }
+        update_guest_pad(sys, pad);
+        // Flush the log every 5 s so a crash or a forced exit still leaves diagnostics.
+        const u64 log_now = svcGetSystemTick();
+        if (log_now >= next_log_tick) {
+            save_log(sys);
+            next_log_tick = log_now + 19200000ULL * 5ULL;
+        }
 
         sys.run_slice();
         if (sys.exit_requested || sys.halt_cpu) break;
 
         const bool new_vblank = sys.gs.frame_count != last_frame;
-        if (new_vblank) last_frame = sys.gs.frame_count;
+        if (new_vblank) {
+            last_frame = sys.gs.frame_count;
+            fps_frames++;
+            const u64 now = svcGetSystemTick();
+            if (now - fps_tick >= 19200000ULL) {
+                g_fps = (int)((u64)fps_frames * 19200000ULL / (now - fps_tick));
+                fps_frames = 0;
+                fps_tick = now;
+            }
+        }
 
         if ((new_vblank || (sys.idle && !sys.in_irq)) && sys.gs.frame_dirty) {
             sys.gs_present();
             present_frame(sys);
-            pace_frame();
+            if (g_settings.frame_limit) pace_frame();
         } else if (sys.idle && !sys.in_irq) {
             svcSleepThread(500000ULL);  // 0.5 ms: waiting for the next interrupt
         }
@@ -480,7 +541,7 @@ void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb
     const double secs = t1 > t0 ? (double)(t1 - t0) / 19200000.0 : 0.0;
 
     if (user_stop && !sys.exit_requested && !sys.halt_cpu) {
-        status_out = strf("%s: stopped (+) | %llu frames | %.2fs", game.name.c_str(),
+        status_out = strf("%s: stopped (+ and -) | %llu frames | %.2fs", game.name.c_str(),
                           (unsigned long long)sys.gs.frame_count, secs);
     } else if (sys.exit_requested) {
         status_out = strf("%s: exit %d | %llu frames | %llu insns | %.2fs | JIT %u blocks",
@@ -552,7 +613,7 @@ void draw_menu(u32* px, u32 stride, const std::vector<GameEntry>& games, int sel
 
     // Footer
     fill_rect(px, stride, 0, 620, kFbW, 2, kColAccentDim);
-    draw_text(px, stride, kListX, 634, "D-Pad: Select    A: Run    Y: Rescan    +: Exit", kColAccent, 2);
+    draw_text(px, stride, kListX, 634, "D-Pad: Select   A: Run   X: Settings   Y: Rescan   +: Exit", kColAccent, 2);
     u32 status_color = kColDim;
     if (status.find("failed") != std::string::npos || status.find("halted") != std::string::npos)
         status_color = kColErr;
@@ -568,6 +629,76 @@ void render_menu(const std::vector<GameEntry>& games, int sel, int scroll, const
     if (!fb) return;
     draw_menu(fb, stride_bytes / 4, games, sel, scroll, status, jit_ok, jit_size_mb);
     framebufferEnd(&g_fb);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings screen
+// ---------------------------------------------------------------------------------------------
+constexpr int kSettingRows = 6;
+
+void draw_settings(int sel) {
+    u32 stride_bytes = 0;
+    u32* px = (u32*)framebufferBegin(&g_fb, &stride_bytes);
+    if (!px) return;
+    const u32 stride = stride_bytes / 4;
+    const auto& s = g_settings;
+    const std::string rows[kSettingRows][2] = {
+        {"Output resolution", s.height >= 1080 ? "1920 x 1080" : "1280 x 720"},
+        {"Aspect ratio", frontend::kAspectNames[s.aspect]},
+        {"Scaling", frontend::kFilterNames[s.filter]},
+        {"Face buttons", frontend::kLayoutNames[s.layout]},
+        {"Limit to 60 fps", s.frame_limit ? "On" : "Off"},
+        {"Show fps", s.show_fps ? "On" : "Off"},
+    };
+    std::fill(px, px + (size_t)stride * kFbH, kColBg);
+    draw_text(px, stride, kListX, 32, "SETTINGS", kColAccent, 4);
+    fill_rect(px, stride, 0, 108, kFbW, 2, kColAccentDim);
+    for (int i = 0; i < kSettingRows; i++) {
+        const int y = kListY + i * 56;
+        if (i == sel) {
+            fill_rect(px, stride, kListX, y, kListW, 48, kColSelected);
+            fill_rect(px, stride, kListX, y, 6, 48, kColAccent);
+        }
+        draw_text(px, stride, kListX + 24, y + 16, rows[i][0], kColText, 2);
+        draw_text_right(px, stride, kFbW - kListX - 24, y + 16, "< " + rows[i][1] + " >", i == sel ? kColAccent : kColDim, 2);
+    }
+    fill_rect(px, stride, 0, 620, kFbW, 2, kColAccentDim);
+    draw_text(px, stride, kListX, 634, "Up/Down: Select   Left/Right: Change   B: Save and return", kColAccent, 2);
+    framebufferEnd(&g_fb);
+}
+
+// Returns the status line for the game list.
+std::string run_settings(PadState* pad) {
+    int sel = 0;
+    draw_settings(sel);
+    while (appletMainLoop()) {
+        padUpdate(pad);
+        const u64 down = padGetButtonsDown(pad);
+        if (down & (HidNpadButton_B | HidNpadButton_X)) break;
+        if (down & HidNpadButton_Down) sel = (sel + 1) % kSettingRows;
+        if (down & HidNpadButton_Up) sel = (sel + kSettingRows - 1) % kSettingRows;
+        const int step = (down & (HidNpadButton_Right | HidNpadButton_A)) ? 1 : ((down & HidNpadButton_Left) ? -1 : 0);
+        if (step) {
+            auto& s = g_settings;
+            auto cycle = [step](int& v, int n) { v = (v + step + n) % n; };
+            switch (sel) {
+                case 0: {
+                    const bool full_hd = s.height < 1080;
+                    s.width = full_hd ? 1920 : 1280;
+                    s.height = full_hd ? 1080 : 720;
+                    break;
+                }
+                case 1: cycle(s.aspect, frontend::kAspectCount); break;
+                case 2: cycle(s.filter, frontend::kFilterCount); break;
+                case 3: cycle(s.layout, frontend::kLayoutCount); break;
+                case 4: s.frame_limit = !s.frame_limit; break;
+                default: s.show_fps = !s.show_fps; break;
+            }
+        }
+        if (down) draw_settings(sel);
+        svcSleepThread(4000000ULL);
+    }
+    return g_settings.save(kSettingsPath) ? "Settings saved." : "Saving settings failed: cannot write sdmc:/manta/settings.ini";
 }
 
 }  // namespace
@@ -586,11 +717,8 @@ int main(int argc, char** argv) {
     mkdir("sdmc:/manta/games", 0777);
     const bool fs_mounted = sd_available();
 
-    NWindow* win = nwindowGetDefault();
-    if (R_FAILED(framebufferCreate(&g_fb, win, kFbW, kFbH, PIXEL_FORMAT_RGBA_8888, 2))) {
-        return 0;
-    }
-    framebufferMakeLinear(&g_fb);
+    g_settings.load(kSettingsPath);
+    if (!open_framebuffer(kFbW, kFbH)) return 0;
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
@@ -610,7 +738,8 @@ int main(int argc, char** argv) {
     while (appletMainLoop()) {
         padUpdate(&pad);
         u64 down = padGetButtonsDown(&pad);
-        if (down & HidNpadButton_Plus) break;
+        // Ignore Plus while Minus is held: that chord has just left a running game.
+        if ((down & HidNpadButton_Plus) && !(padGetButtons(&pad) & HidNpadButton_Minus)) break;
 
         if (down & HidNpadButton_Y) {
             if (fs_mounted) {
@@ -620,6 +749,11 @@ int main(int argc, char** argv) {
                 scroll = std::min(scroll, std::max(0, sel));
                 status = games.empty() ? "Rescanned: no games found in sdmc:/manta/games/." : "Rescanned.";
             }
+            dirty = true;
+        }
+
+        if (down & HidNpadButton_X) {
+            status = run_settings(&pad);
             dirty = true;
         }
 
@@ -635,7 +769,10 @@ int main(int argc, char** argv) {
             if ((down & HidNpadButton_A) && (down & HidNpadButton_B) == 0) {
                 // Make sure the selection is on screen, then launch.
                 std::string result;
+                const bool full_hd = g_settings.height >= 1080;
+                resize_framebuffer(full_hd ? 1920 : kFbW, full_hd ? 1080 : kFbH);
                 run_game(games[(size_t)sel], &pad, jit_ok, kJitSizeMb, result);
+                resize_framebuffer(kFbW, kFbH);
                 status = result;
                 dirty = true;
             }
