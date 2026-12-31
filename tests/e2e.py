@@ -203,15 +203,25 @@ def build_disc_stage1_elf():
 
 
 def build_disc_stage2_elf():
-    """Second ELF loaded from the disc: checks argc/argv[1] passed by stage 1."""
+    """Second ELF loaded from the disc: LoadExecPS2 prepends the executable path."""
     d = Data()
     msg = d.cstr('stage2-ok\n')
     a = Asm()
-    a.lw(T0, 4, A0)             # argc
-    a.addiu(T1, ZERO, 2)
+    a.lw(T0, 4, A0)             # argc: caller's 2 args + path = 3
+    a.addiu(T1, ZERO, 3)
     a.bne(T0, T1, 'fail')
     a.nop()
-    a.lw(T2, 12, A0)            # argv[1]
+    a.lw(T2, 8, A0)             # argv[0] = executable path
+    a.lw(T3, 0, T2)
+    a.li32(T4, 0x6F726463)      # "cdro"
+    a.bne(T3, T4, 'fail')
+    a.nop()
+    a.lw(T2, 12, A0)            # argv[1] = caller's argv[0] ("STAGE2")
+    a.lw(T3, 0, T2)
+    a.li32(T4, 0x47415453)      # "STAG"
+    a.bne(T3, T4, 'fail')
+    a.nop()
+    a.lw(T2, 16, A0)            # argv[2] = caller's argv[1] ("nested-ok")
     a.lw(T3, 0, T2)
     a.li32(T4, 0x7473656E)      # "nest"
     a.bne(T3, T4, 'fail')

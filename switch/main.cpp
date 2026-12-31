@@ -29,6 +29,7 @@
 #include "../src/version.h"
 #include "../src/frontend.h"
 #include "font8x8.h"
+#include "gl_renderer.h"
 
 // ---------------------------------------------------------------------------------------------
 // JIT platform hooks (see src/system.h)
@@ -100,27 +101,29 @@ constexpr int kRowH = 42;
 constexpr int kVisibleRows = 10;
 
 Framebuffer g_fb;
+bool g_fb_open = false;
 int g_fb_w = kFbW, g_fb_h = kFbH;  // current framebuffer size (the menu always uses 1280x720)
 
 constexpr const char* kSettingsPath = "sdmc:/manta/settings.ini";
 frontend::Settings g_settings;
 frontend::Scaler g_scaler;
+SwitchGlRenderer g_gl;
 int g_fps = 0;
 
+void close_framebuffer() {
+    if (!g_fb_open) return;
+    framebufferClose(&g_fb);
+    g_fb_open = false;
+}
+
 bool open_framebuffer(int w, int h) {
+    close_framebuffer();
     if (R_FAILED(framebufferCreate(&g_fb, nwindowGetDefault(), (u32)w, (u32)h, PIXEL_FORMAT_RGBA_8888, 2))) return false;
+    g_fb_open = true;
     framebufferMakeLinear(&g_fb);
     g_fb_w = w;
     g_fb_h = h;
     return true;
-}
-
-// Falls back to the previous size if the new one is not available.
-bool resize_framebuffer(int w, int h) {
-    if (w == g_fb_w && h == g_fb_h) return true;
-    const int old_w = g_fb_w, old_h = g_fb_h;
-    framebufferClose(&g_fb);
-    return open_framebuffer(w, h) || open_framebuffer(old_w, old_h);
 }
 
 inline u32 rgba(u32 r, u32 g, u32 b, u32 a = 0xFF) {
@@ -234,13 +237,6 @@ bool ends_with_ci(const std::string& s, const char* ext) {
     return true;
 }
 
-std::string trim(const std::string& s) {
-    size_t a = 0, b = s.size();
-    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
-    return s.substr(a, b - a);
-}
-
 bool sd_available() {
     DIR* d = opendir("sdmc:/");
     if (!d) return false;
@@ -345,20 +341,43 @@ void pace_frame() {
     g_next_frame_tick += frame_ticks;
 }
 
-void present_frame(System& sys) {
+void present_frame(System& sys, bool use_gl) {
+    const Gs& gs = sys.gs;
+    const bool has_picture = gs.out_w > 0 && gs.out_h > 0 && gs.out.size() >= (size_t)gs.out_w * gs.out_h;
+    if (use_gl) {
+        g_gl.present(has_picture ? gs.out.data() : nullptr, has_picture ? gs.out_w : 0, has_picture ? gs.out_h : 0,
+                     g_settings.aspect, g_settings.filter, g_fps, g_settings.show_fps);
+        return;
+    }
+    if (!g_fb_open) return;
     u32 stride_bytes = 0;
     u32* fb = (u32*)framebufferBegin(&g_fb, &stride_bytes);
     if (!fb) return;
-    u32 stride = stride_bytes / 4;
-    std::fill(fb, fb + (size_t)stride * g_fb_h, rgba(0, 0, 0));
-
-    const Gs& gs = sys.gs;
-    if (gs.out_w > 0 && gs.out_h > 0 && gs.out.size() >= (size_t)gs.out_w * gs.out_h) {
+    const u32 stride = stride_bytes / 4;
+    if (!has_picture) {
+        std::fill(fb, fb + (size_t)stride * g_fb_h, rgba(0, 0, 0));
+    } else {
+        // The scaler overwrites the whole picture area every frame, so only the letterbox /
+        // pillarbox bars need clearing instead of the full 1280x720 surface.
         const frontend::Rect r = frontend::fit_picture(g_fb_w, g_fb_h, g_settings.aspect);
+        if (r.y > 0) std::fill(fb, fb + (size_t)stride * r.y, 0u);
+        if (r.y + r.h < g_fb_h)
+            std::fill(fb + (size_t)(r.y + r.h) * stride, fb + (size_t)stride * g_fb_h, 0u);
+        if (r.x > 0 || r.x + r.w < g_fb_w) {
+            for (int y = r.y; y < r.y + r.h; y++) {
+                u32* row = fb + (size_t)y * stride;
+                if (r.x > 0) std::fill(row, row + r.x, 0u);
+                if (r.x + r.w < g_fb_w) std::fill(row + r.x + r.w, row + stride, 0u);
+            }
+        }
         g_scaler.run(gs.out.data(), gs.out_w, gs.out_h, fb + (size_t)r.y * stride + r.x, stride, r.w, r.h,
                      g_settings.filter, true);
     }
-    if (g_settings.show_fps) draw_text(fb, stride, 8, 8, strf("%d fps", g_fps), kColGreen, 2);
+    if (g_settings.show_fps) {
+        char text[24];
+        std::snprintf(text, sizeof(text), "%d fps", g_fps);
+        draw_text(fb, stride, 8, 8, text, kColGreen, 2);
+    }
     framebufferEnd(&g_fb);
 }
 
@@ -392,8 +411,12 @@ void update_guest_pad(System& sys, const PadState* pad) {
         if (held & m.host) buttons |= m.guest;
     sys.pad.buttons = buttons;
 
-    // libnx sticks are -32767..32767 with +Y up; the DualShock is 0..255 with +Y down.
-    auto axis = [](s32 v) { return (u8)std::clamp((v + 32768) >> 8, 0, 255); };
+    // Analog sticks: libnx reports -32767..32767 with +Y up; the DualShock uses 0..255
+    // with +Y down. A small dead zone keeps resting sticks centred at 0x80.
+    auto axis = [](s32 v) {
+        if (v > -1200 && v < 1200) v = 0;
+        return (u8)std::clamp((v + 32768) >> 8, 0, 255);
+    };
     const HidAnalogStickState l = padGetStickPos(pad, 0), r = padGetStickPos(pad, 1);
     sys.pad.lx = axis(l.x);
     sys.pad.ly = axis(-l.y);
@@ -401,9 +424,22 @@ void update_guest_pad(System& sys, const PadState* pad) {
     sys.pad.ry = axis(-r.y);
 }
 
-void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb, std::string& status_out) {
+void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb, std::string& status_out,
+              bool use_gl, const std::string& gl_error) {
     auto sys_holder = std::make_unique<System>();
     System& sys = *sys_holder;
+    sys.pad.skip_movies = g_settings.skip_movies;
+    // Memory-card persistence on the SD card: sdmc:/manta/saves/mc0.mcs.
+    {
+        constexpr const char* kSaveFile = "sdmc:/manta/saves/mc0.mcs";
+        sys.memcard.loader = [](std::vector<u8>& out) { return read_file("sdmc:/manta/saves/mc0.mcs", out); };
+        sys.memcard.saver = [](const std::vector<u8>& bytes) {
+            std::ofstream f(kSaveFile, std::ios::binary | std::ios::trunc);
+            if (!f) return;
+            if (!bytes.empty()) f.write((const char*)bytes.data(), (std::streamsize)bytes.size());
+            f.flush();
+        };
+    }
     IsoImage iso;
     iso.set_log([&sys](const std::string& line) { sys.log += line; });
     DirDisc dir;
@@ -474,6 +510,20 @@ void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb
 
     sys.logf("[manta] starting %s: pc=%08x gp=%08x jit=%s (%u MB)\n", game.name.c_str(), entry, gp,
              jit_ok ? "on" : "off (interpreter)", jit_size_mb);
+    if (use_gl)
+        sys.logf("[manta] renderer: OpenGL ES (EGL), surface %dx%d\n", g_gl.width(), g_gl.height());
+    else if (!gl_error.empty())
+        sys.logf("[manta] renderer: software (OpenGL ES failed: %s)\n", gl_error.c_str());
+    else
+        sys.logf("[manta] renderer: software\n");
+
+    // Take the first input sample before the guest starts polling PADMAN buffers.
+    padUpdate(pad);
+    update_guest_pad(sys, pad);
+    bool pad_connected = padIsConnected(pad);
+    sys.logf("[manta] pad %s; face buttons: %s\n", pad_connected ? "connected" : "not connected",
+             g_settings.layout == frontend::kLayoutLetters ? "A=Cross (confirm), B=Circle (cancel)"
+                                                           : "B=Cross (confirm), A=Circle (cancel)");
 
     const u64 t0 = svcGetSystemTick();
     u64 last_frame = ~0ull;
@@ -482,18 +532,48 @@ void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb
     u64 fps_tick = t0;
     int fps_frames = 0;
     g_fps = 0;
+    // Append only newly produced log bytes every 5 s instead of rewriting the whole buffer.
+    size_t log_flushed = 0;
+    auto flush_log = [&]() {
+        if (sys.log.size() == log_flushed) return;
+        std::ios::openmode mode = std::ios::binary | std::ios::trunc;
+        size_t off = 0;
+        if (sys.log.size() > log_flushed) {
+            mode = std::ios::binary | std::ios::app;
+            off = log_flushed;
+        }
+        std::ofstream f("sdmc:/manta/manta.log", mode);
+        if (!f) return;
+        f.write(sys.log.data() + off, (std::streamsize)(sys.log.size() - off));
+        log_flushed = sys.log.size();
+    };
+    save_log(sys);
+    log_flushed = sys.log.size();
+
+    // Input and system events are polled at 250 Hz; polling on every 16K-instruction slice
+    // only adds HID/NV service overhead and steals frame time.
+    constexpr u64 kPadPollTicks = 19200000ULL / 250ULL;
+    u64 next_pad_tick = t0;
+    // Plus alone is the guest START button; Plus + Minus returns to the menu.
+    constexpr u64 kQuitChord = HidNpadButton_Plus | HidNpadButton_Minus;
     while (true) {
         if (!applet_check()) { user_stop = true; break; }
-        padUpdate(pad);
-        // Plus alone is the guest START button; Plus + Minus returns to the menu.
-        const u64 quit = HidNpadButton_Plus | HidNpadButton_Minus;
-        if ((padGetButtons(pad) & quit) == quit) { user_stop = true; break; }
-        update_guest_pad(sys, pad);
+        u64 now = svcGetSystemTick();
+        if (now >= next_pad_tick) {
+            next_pad_tick = now + kPadPollTicks;
+            padUpdate(pad);
+            const bool connected = padIsConnected(pad);
+            if (connected != pad_connected) {
+                pad_connected = connected;
+                sys.logf("[manta] pad %s\n", connected ? "connected" : "disconnected");
+            }
+            if ((padGetButtons(pad) & kQuitChord) == kQuitChord) { user_stop = true; break; }
+            update_guest_pad(sys, pad);
+        }
         // Flush the log every 5 s so a crash or a forced exit still leaves diagnostics.
-        const u64 log_now = svcGetSystemTick();
-        if (log_now >= next_log_tick) {
-            save_log(sys);
-            next_log_tick = log_now + 19200000ULL * 5ULL;
+        if (now >= next_log_tick) {
+            flush_log();
+            next_log_tick = now + 19200000ULL * 5ULL;
         }
 
         sys.run_slice();
@@ -513,7 +593,7 @@ void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb
 
         if ((new_vblank || (sys.idle && !sys.in_irq)) && sys.gs.frame_dirty) {
             sys.gs_present();
-            present_frame(sys);
+            present_frame(sys, use_gl);
             if (g_settings.frame_limit) pace_frame();
         } else if (sys.idle && !sys.in_irq) {
             svcSleepThread(500000ULL);  // 0.5 ms: waiting for the next interrupt
@@ -616,7 +696,7 @@ void render_menu(const std::vector<GameEntry>& games, int sel, int scroll, const
 // ---------------------------------------------------------------------------------------------
 // Settings screen
 // ---------------------------------------------------------------------------------------------
-constexpr int kSettingRows = 6;
+constexpr int kSettingRows = 8;
 
 void draw_settings(int sel) {
     u32 stride_bytes = 0;
@@ -628,9 +708,11 @@ void draw_settings(int sel) {
         {"Output resolution", s.height >= 1080 ? "1920 x 1080" : "1280 x 720"},
         {"Aspect ratio", frontend::kAspectNames[s.aspect]},
         {"Scaling", frontend::kFilterNames[s.filter]},
+        {"Renderer", frontend::kRendererNames[s.renderer]},
         {"Face buttons", frontend::kLayoutNames[s.layout]},
         {"Limit to 60 fps", s.frame_limit ? "On" : "Off"},
         {"Show fps", s.show_fps ? "On" : "Off"},
+        {"Skip movies", s.skip_movies ? "On" : "Off"},
     };
     std::fill(px, px + (size_t)stride * kFbH, kColBg);
     draw_text(px, stride, kListX, 32, "SETTINGS", kColAccent, 4);
@@ -672,9 +754,11 @@ std::string run_settings(PadState* pad) {
                 }
                 case 1: cycle(s.aspect, frontend::kAspectCount); break;
                 case 2: cycle(s.filter, frontend::kFilterCount); break;
-                case 3: cycle(s.layout, frontend::kLayoutCount); break;
-                case 4: s.frame_limit = !s.frame_limit; break;
-                default: s.show_fps = !s.show_fps; break;
+                case 3: cycle(s.renderer, frontend::kRendererCount); break;
+                case 4: cycle(s.layout, frontend::kLayoutCount); break;
+                case 5: s.frame_limit = !s.frame_limit; break;
+                case 6: s.show_fps = !s.show_fps; break;
+                default: s.skip_movies = !s.skip_movies; break;
             }
         }
         if (down) draw_settings(sel);
@@ -697,6 +781,7 @@ int main(int argc, char** argv) {
     // already mounted, so only check that the pre-mounted filesystem is usable.
     mkdir("sdmc:/manta", 0777);        // EEXIST is fine
     mkdir("sdmc:/manta/games", 0777);
+    mkdir("sdmc:/manta/saves", 0777);
     const bool fs_mounted = sd_available();
 
     g_settings.load(kSettingsPath);
@@ -704,7 +789,9 @@ int main(int argc, char** argv) {
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
-    padInitializeDefault(&pad);
+    // Accept any controller slot (handheld, Player 1 and other assigned IDs), not only
+    // No1/Handheld: some controllers enumerate as a different player after hbmenu.
+    padInitializeAny(&pad);
 
     constexpr u32 kJitSizeMb = 16;
     const bool jit_ok = ee_jit_init(kJitSizeMb << 20);
@@ -752,9 +839,26 @@ int main(int argc, char** argv) {
                 // Make sure the selection is on screen, then launch.
                 std::string result;
                 const bool full_hd = g_settings.height >= 1080;
-                resize_framebuffer(full_hd ? 1920 : kFbW, full_hd ? 1080 : kFbH);
-                run_game(games[(size_t)sel], &pad, jit_ok, kJitSizeMb, result);
-                resize_framebuffer(kFbW, kFbH);
+                const int gw = full_hd ? 1920 : kFbW;
+                const int gh = full_hd ? 1080 : kFbH;
+                bool use_gl = false;
+                std::string gl_error;
+                if (g_settings.renderer == frontend::kRendererOpenGL) {
+                    // EGL takes over the default NWindow while the game runs; release the
+                    // menu framebuffer's buffers first, then size the window for the game.
+                    close_framebuffer();
+                    nwindowSetDimensions(nwindowGetDefault(), (u32)gw, (u32)gh);
+                    if (g_gl.init()) {
+                        use_gl = true;
+                    } else {
+                        gl_error = g_gl.error();
+                        g_gl.shutdown();
+                    }
+                }
+                if (!use_gl && !open_framebuffer(gw, gh)) open_framebuffer(kFbW, kFbH);
+                run_game(games[(size_t)sel], &pad, jit_ok, kJitSizeMb, result, use_gl, gl_error);
+                if (use_gl) g_gl.shutdown();
+                if (!g_fb_open || g_fb_w != kFbW || g_fb_h != kFbH) open_framebuffer(kFbW, kFbH);
                 status = result;
                 dirty = true;
             }

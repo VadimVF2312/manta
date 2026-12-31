@@ -195,8 +195,10 @@ delay slot, ветвления, BC1/BC2, ERET, циклы и т.д.). Кажды
 pc\build.bat msvc
 ```
 
-Результат: `build_pc\manta.exe`. В скрипте есть также режим `pc\build.bat gcc` для
-окружений с нативным MinGW `g++` (в текущем окружении не проверялся).
+Результат: `Manta.exe` в корне репозитория (GUI-лаунчер для запуска двойным кликом),
+`build_pc\manta.exe` (консольный раннер) и `build_pc\manta_autotest.exe` (автоматический
+тестер прогресса, см. ниже). В скрипте есть также режим `pc\build.bat gcc` для окружений с
+нативным MinGW `g++` (в текущем окружении не проверялся).
 
 ### Nintendo Switch (devkitPro)
 
@@ -243,18 +245,57 @@ build_pc\manta.exe --iso dump.bin --no-window --log run.log --stats
 `--no-window` (headless),
 `--frames N` (остановиться после N VBlank), `--screenshot FILE` (BMP последнего кадра),
 `--log FILE`, `--stats`, `--config FILE` (файл настроек, по умолчанию `manta.ini` рядом с
-программой), `--fullscreen`, `--scale N` (масштаб окна), `--trace`, `--jit-size N`
+программой), `--fullscreen`, `--scale N` (масштаб окна), `--renderer NAME` (`software` — GDI
+или `opengl` — WGL, только на этот запуск), `--trace`, `--jit-size N`
 (для AArch64-сборок), `--version`, `--help`. Всё после `--` передаётся гостю как аргументы
 командной строки.
 
 **Настройки** находятся в меню окна и сохраняются в `manta.ini`:
 
 - **Video** — разрешение окна (от 640×480 до 3840×2160), формат кадра (4:3, 16:9, растянуть),
-  сглаживание, полный экран (F11 или Alt+Enter), ограничение 60 fps, показ fps;
-- **Controls** — переназначение любой кнопки и направления стиков, сброс к значениям по умолчанию.
+  сглаживание, **Renderer** (`OpenGL` — аппаратное масштабирование и фильтрация кадра через WGL;
+  `Software` — программный GDI-вывод; при недоступности OpenGL автоматически включается software),
+  полный экран (F11 или Alt+Enter), ограничение 60 fps, показ fps;
+- **Controls** — переназначение любой кнопки и направления стиков, сброс к значениям по умолчанию,
+  строка `Gamepad: ...` показывает найденный геймпад.
 
 Клавиши по умолчанию: стрелки — D-Pad, X/C/Z/V — ✕/○/□/△, Q/E — L1/R1, 1/3 — L2/R2, F/G — L3/R3,
 Enter — Start, Backspace — Select, WASD — левый стик, IJKL — правый стик, Esc — выход.
+**F12** сохраняет скриншот в `screenshots\` рядом с `manta.ini`.
+
+Геймпады на PC подключаются автоматически (опрос 250 Гц):
+- **XInput** (Xbox 360/One/Series и совместимые): A — ✕ (Cross), B — ○, X — □, Y — △,
+  LB/RB — L1/R1, LT/RT — L2/R2, D-Pad, Back — Select, Start, клики стиков — L3/R3;
+- **DirectInput** (DualShock 4/DualSense, Switch Pro Controller, универсальные USB/Bluetooth-пады):
+  определяется по имени устройства и маппится в те же кнопки PS2; стики имеют мёртвую зону.
+  Клавиатура и геймпад работают одновременно.
+
+### Автоматический тест прогресса (PC, headless)
+
+`build_pc\manta_autotest.exe` — отдельный headless-бинарник для автономных прогонов
+образа: сам подаёт нажатия по расписанию, снимает PNG-скриншоты в заданные кадры,
+пишет отчёт о вехах и ошибках с номерами кадров и останавливается при падении гостя
+(например, при выполнении мусорных инструкций EE). Полный лог пишется в
+`<out>/run.log`, отчёт — в `<out>/report.txt`, скриншоты — в `<out>/shot_<кадр>.png`.
+
+```bat
+build_pc\manta_autotest.exe --iso game.iso --frames 4000 --autoplay ^
+    --shots 900,1400,2000,2600 --out tests\research\auto1 --heartbeat 400
+build_pc\manta_autotest.exe --iso game.iso --frames 4000 --profile splinter-cell ^
+    --expect "diSearchInfo" --forbid "unhandled" --out tests\research\auto2
+build_pc\manta_autotest.exe --dir D:\extracted_disc --frames 1200 ^
+    --pads "250-260:4000;900-905:0008" --shot-every 300 --out tests\research\auto3
+```
+
+Опции: `--iso`/`--dir`/`--elf` (вход), `--frames N`, `--timeout SEC`, `--pads "a-b:MASK;..."`
+(маска кнопок PS2: START=0008, CROSS=4000, DOWN=0040 и т.д.), `--pads-file FILE`,
+`--autoplay` (тап Cross на 250-м кадре, затем Start+Cross каждые `--auto-every` кадров
+начиная с `--auto-start`), `--profile splinter-cell` (готовый сценарий пропуска роликов
+и входа в меню), `--shots F1,F2,...`, `--shot-every N`, `--vram`, `--ppm`, `--out DIR`,
+`--log FILE`, `--heartbeat N`, `--watch SUBSTR`, `--stop-on SUBSTR`, `--expect SUBSTR`
+(код возврата 4, если подстрока не встретилась), `--forbid SUBSTR`, `--no-stop-on-error`,
+`--unknown-limit N`, `--quiet`. Коды возврата: 0 — норма, 2 — падение/сработал `--forbid`,
+3 — таймаут, 4 — не выполнен `--expect`.
 
 ### Switch
 
@@ -291,7 +332,12 @@ Enter — Start, Backspace — Select, WASD — левый стик, IJKL — п
 | Во время работы | + и − вместе | остановить программу и вернуться в меню |
 
 Настройки хранятся в `sdmc:/manta/settings.ini`: разрешение вывода (1280×720 или 1920×1080), формат
-кадра, сглаживание, раскладка кнопок (по положению или по букве), ограничение 60 fps, показ fps.
+кадра, сглаживание, рендерер (`OpenGL` — EGL/OpenGL ES 2 с аппаратным масштабированием кадра на
+GPU, `Software` — программный вывод в libnx-фреймбуфер; при ошибке инициализации EGL автоматически
+используется software), раскладка кнопок, ограничение 60 fps, показ fps. По умолчанию раскладка
+«по букве»: A — Cross (подтверждение), B — Circle (отмена); в настройках можно включить
+раскладку по позиции (B — Cross). Старые файлы настроек без номера версии автоматически
+переводятся на новый вариант по умолчанию.
 
 В меню отображается, доступен ли JIT («JIT: AArch64 recompiler…» или «JIT unavailable:
 interpreter mode») и статистика последнего запуска. Если JIT недоступен, ядро всё равно

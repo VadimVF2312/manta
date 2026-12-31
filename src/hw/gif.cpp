@@ -68,12 +68,6 @@ void gif_packed_write(System& s, u32 reg, const u32 w[4]) {
         case 0x0E: {  // A+D: data = w0,w1 ; register address = w2[7:0]
             u64 data = (u64)w[0] | ((u64)w[1] << 32);
             u32 addr = w[2] & 0xFFu;
-            static int dbg_ad = 0;
-            if (dbg_ad < 20) {
-                dbg_ad++;
-                std::fprintf(stderr, "[dbgad] w0=%08x w1=%08x w2=%08x w3=%08x addr=%02x data=%016llx\n",
-                             w[0], w[1], w[2], w[3], addr, (unsigned long long)data);
-            }
             if (addr != 0x0F) s.gs_write_reg(addr, data);
             break;
         }

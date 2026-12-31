@@ -209,77 +209,74 @@ const Tables& tables() {
     return t;
 }
 
-void idct(const s32 in[64], s16 out[64]) {
-    const Tables& t = tables();
-    s32 tmp[64];
-    for (int y = 0; y < 8; y++) {
-        const s32* row = in + y * 8;
-        int last = 7;
-        while (last >= 0 && !row[last]) last--;
-        for (int x = 0; x < 8; x++) {
-            s32 acc = 0;
-            for (int u = 0; u <= last; u++) acc += row[u] * t.cosine[u][x];
-            tmp[y * 8 + x] = (acc + 128) >> 8;  // keep 4 fraction bits
+struct ColorLuts {
+    s32 lum[256], rcr[256], gcr[256], gcb[256], bcb[256];
+    ColorLuts() {
+        for (int i = 0; i < 256; i++) {
+            lum[i] = (0x95 * (i > 16 ? i - 16 : 0)) >> 6;
+            const int c = i - 128;
+            rcr[i] = (0xcc * c) >> 6;
+            gcr[i] = (-0x68 * c) >> 6;
+            gcb[i] = (-0x32 * c) >> 6;
+            bcb[i] = (0x102 * c) >> 6;
         }
     }
-    for (int x = 0; x < 8; x++)
-        for (int y = 0; y < 8; y++) {
-            s32 acc = 0;
-            for (int v = 0; v < 8; v++) acc += tmp[v * 8 + x] * t.cosine[v][y];
-            out[y * 8 + x] = (s16)((acc + (1 << 15)) >> 16);
+};
+const ColorLuts& color_luts() {
+    static const ColorLuts l;
+    return l;
+}
+
+void idct(const s32 in[64], s16 out[64]) {
+    const Tables& t = tables();
+    // All-AC-zero blocks (flat macroblocks) produce one constant value.
+    bool has_ac = false;
+    for (int i = 1; i < 64; i++)
+        if (in[i]) { has_ac = true; break; }
+    if (!has_ac) {
+        const s32 tmp = (in[0] * 1448 + 128) >> 8;
+        const s16 v = (s16)((tmp * 1448 + (1 << 15)) >> 16);
+        for (int i = 0; i < 64; i++) out[i] = v;
+        return;
+    }
+    s32 tmp[64];
+    int nz_rows[8], nz_count = 0;
+    // Row pass: accumulate the eight outputs of each nonzero input row in parallel over x so
+    // the compiler can vectorise it (same integer accumulation order as before).
+    for (int y = 0; y < 8; y++) {
+        const s32* row = in + y * 8;
+        int idx[8], n = 0;
+        for (int u = 0; u < 8; u++)
+            if (row[u]) idx[n++] = u;
+        if (!n) continue;
+        nz_rows[nz_count++] = y;
+        s32 acc[8] = {};
+        for (int k = 0; k < n; k++) {
+            const int u = idx[k];
+            const s32 c = row[u];
+            const s32* cosu = t.cosine[u];
+            for (int x = 0; x < 8; x++) acc[x] += c * cosu[x];
         }
+        s32* dst = tmp + y * 8;
+        for (int x = 0; x < 8; x++) dst[x] = (acc[x] + 128) >> 8;  // keep 4 fraction bits
+    }
+    // Column pass: produce one output row at a time from the nonzero intermediate rows.
+    for (int y = 0; y < 8; y++) {
+        s32 acc[8] = {};
+        for (int k = 0; k < nz_count; k++) {
+            const int v = nz_rows[k];
+            const s32 c = t.cosine[v][y];
+            const s32* src = tmp + v * 8;
+            for (int x = 0; x < 8; x++) acc[x] += src[x] * c;
+        }
+        s16* dst = out + y * 8;
+        for (int x = 0; x < 8; x++) dst[x] = (s16)((acc[x] + (1 << 15)) >> 16);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Decoder: one command execution attempt
 // ---------------------------------------------------------------------------------------------
-
-// Temporary diagnostic: dump YCbCr input and RGB32 output of selected full-frame CSC commands.
-FILE* g_csc_in = nullptr;
-FILE* g_csc_out = nullptr;
-int g_csc_dump_id = 0;
-int dump_csc_begin(u32 mbc, System& s) {
-    if (mbc != 0x340) return 0;
-    static int idx = 0;
-    idx++;
-    s.ipu.csc_frames = (u64)idx;
-    if (idx >= 20 && idx <= 62) {
-        char name[128];
-        std::snprintf(name, sizeof(name), "tests/research/csci_%03d.bin", idx);
-        g_csc_in = std::fopen(name, "wb");
-        if (idx == 29 || idx == 31 || idx == 51) {
-            std::snprintf(name, sizeof(name), "tests/research/csco_%03d.bin", idx);
-            g_csc_out = std::fopen(name, "wb");
-        } else {
-            g_csc_out = nullptr;
-        }
-        g_csc_dump_id = idx;
-        std::fprintf(stderr, "[dbgipu] CSC dump #%d start\n", idx);
-        return idx;
-    }
-    return 0;
-}
-void dump_csc_mb(int, u32, const u8* raw) {
-    if (g_csc_in) std::fwrite(raw, 1, 384, g_csc_in);
-}
-void dump_csc_out_mb(int, u32, const u8* data, size_t n) {
-    if (g_csc_out) std::fwrite(data, 1, n, g_csc_out);
-}
-void dump_csc_abort(int) {
-    if (g_csc_in) { std::fclose(g_csc_in); g_csc_in = nullptr; }
-    if (g_csc_out) { std::fclose(g_csc_out); g_csc_out = nullptr; }
-    g_csc_dump_id = 0;
-}
-void dump_csc_end(int) {
-    if (g_csc_in) { std::fclose(g_csc_in); g_csc_in = nullptr; }
-    if (g_csc_out) { std::fclose(g_csc_out); g_csc_out = nullptr; }
-    std::fprintf(stderr, "[dbgipu] CSC dump #%d end\n", g_csc_dump_id);
-    if (g_csc_dump_id == 30) {
-        g_watch_lo = 0x613bc0; g_watch_hi = 0x613bc0 + 0x40000; g_watch_budget = 120;
-        std::fprintf(stderr, "[dbgipu] enabling watch on frame buffer\n");
-    }
-    g_csc_dump_id = 0;
-}
 
 class Decoder {
 public:
@@ -329,19 +326,36 @@ private:
     // Next n (1..32) bits, zero padded past the end of the available input.
     u32 peek(u32 n) {
         if (avail() < (s64)n) fill(n);
-        u64 v = 0;
         const size_t byte = ipu.pos >> 3;
-        for (size_t i = 0; i < 5; i++) v = (v << 8) | (byte + i < ipu.in.size() ? ipu.in[byte + i] : 0);
-        return (u32)((v >> (40 - (ipu.pos & 7u) - n)) & (n == 32 ? 0xFFFFFFFFull : ((1ull << n) - 1)));
+        const u32 sh = (u32)(ipu.pos & 7u);
+        u64 v;
+        if (byte + 8 <= ipu.in.size()) {
+            v = bswap64(rd64(ipu.in.data() + byte));
+        } else {
+            v = 0;
+            const size_t sz = ipu.in.size();
+            for (size_t i = 0; i < 8; i++) v = (v << 8) | (byte + i < sz ? ipu.in[byte + i] : 0);
+        }
+        return (u32)((v >> (64 - sh - n)) & (n == 32 ? 0xFFFFFFFFull : ((1ull << n) - 1)));
     }
     void skip(u32 n) {
-        if (avail() < (s64)n) fill(n);
-        if (avail() < (s64)n) { starved = true; return; }
+        if (avail() < (s64)n) {
+            fill(n);
+            if (avail() < (s64)n) { starved = true; return; }
+        }
         ipu.pos += n;
     }
     u32 get(u32 n) {
+        if (avail() < (s64)n) {
+            fill(n);
+            if (avail() < (s64)n) {
+                const u32 v = peek(n);
+                starved = true;
+                return v;
+            }
+        }
         const u32 v = peek(n);
-        skip(n);
+        ipu.pos += n;
         return v;
     }
     template <int Bits>
@@ -423,7 +437,7 @@ private:
 
     // Decodes the coded blocks into a planar macroblock: Y 16x16, Cb 8x8, Cr 8x8.
     void macroblock(bool intra, bool field_dct, u32 cbp, s16 mb[384]) {
-        std::fill(mb, mb + 384, (s16)0);
+        if (cbp != 0x3Fu) std::fill(mb, mb + 384, (s16)0);
         for (int b = 0; b < 6 && !starved && !bad; b++) {
             if (!(cbp & (32u >> b))) continue;
             s16 px[64];
@@ -476,15 +490,6 @@ private:
             ipu.ctrl |= 1u << 14;
         } else if (!finish_stream(cbp)) {
             return rollback();
-        }
-        {
-            static int dbg_bd = 0;
-            if (dbg_bd < 6) {
-                dbg_bd++;
-                std::fprintf(stderr, "[dbgipu] BDEC cmd=%08x intra=%d field=%d cbp=%02x mb[0..15]:", cmd, (int)intra, (int)((cmd>>25)&1), cbp);
-                for (int i = 0; i < 16; i++) std::fprintf(stderr, " %d", (int)mb[i]);
-                std::fprintf(stderr, " | Y8:%d Y16:%d Cb:%d Cr:%d\n", (int)mb[0], (int)mb[128], (int)mb[256], (int)mb[320]);
-            }
         }
         s.ipu_out_append((const u8*)mb, sizeof(mb));
         return true;
@@ -559,8 +564,27 @@ private:
 
     // ---- tables and colour conversion ----
     bool read_bytes(u8* dst, u32 n) {
-        for (u32 i = 0; i < n; i++) dst[i] = (u8)get(8);
-        return !starved;
+        u32 done = 0;
+        while (done < n) {
+            if ((ipu.pos & 7u) == 0) {
+                const size_t byte = ipu.pos >> 3;
+                size_t have = byte < ipu.in.size() ? ipu.in.size() - byte : 0;
+                if (have == 0) {
+                    fill(8);
+                    have = byte < ipu.in.size() ? ipu.in.size() - byte : 0;
+                    if (have == 0) { starved = true; return false; }
+                }
+                const u32 take = (u32)std::min<size_t>(n - done, have);
+                std::memcpy(dst + done, ipu.in.data() + byte, take);
+                ipu.pos += (s64)take * 8;
+                done += take;
+                continue;
+            }
+            const u32 v = get(8);
+            if (starved) return false;
+            dst[done++] = (u8)v;
+        }
+        return true;
     }
     bool setiq() {
         u8 m[64];
@@ -577,19 +601,13 @@ private:
     }
     bool csc() {
         const u32 mbc = ipu.cmd & 0x7FFu;
-        const int dump_idx = dump_csc_begin(mbc, s);
         while (ipu.st.count < mbc) {
             u8 raw[384];
-            if (!read_bytes(raw, 384)) { dump_csc_abort(dump_idx); return rollback(); }
-            if (dump_idx) dump_csc_mb(dump_idx, ipu.st.count, raw);
-            const size_t out0 = s.ipu.out.size();
+            if (!read_bytes(raw, 384)) return rollback();
             emit_rgb(raw);
-            if (dump_idx)
-                dump_csc_out_mb(dump_idx, ipu.st.count, s.ipu.out.data() + out0, s.ipu.out.size() - out0);
             ipu.st.count++;
             commit();
         }
-        if (dump_idx) dump_csc_end(dump_idx);
         return true;
     }
     bool pack() {
@@ -628,36 +646,42 @@ private:
         s.ipu_out_append(out, sizeof(out));
     }
     void emit_rgb(const u8 raw[384]) {
+        const ColorLuts& L = color_luts();
         const bool idec_cmd = (ipu.cmd >> 28) == 1;
         const u8 sign = idec_cmd && (ipu.cmd & (1u << 25)) ? 0x80 : 0;
         const int th0 = (int)(ipu.th & 0x1FFu), th1 = (int)((ipu.th >> 16) & 0x1FFu);
         u8 out[1024];
-        for (int y = 0; y < 16; y++)
-            for (int x = 0; x < 16; x++) {
-                // The hardware's fixed-point BT.601 studio-swing conversion.
-                const int yy = raw[y * 16 + x];
-                const int cb = raw[256 + (y >> 1) * 8 + (x >> 1)] - 128;
-                const int cr = raw[320 + (y >> 1) * 8 + (x >> 1)] - 128;
-                const int lum = (0x95 * std::max(0, yy - 16)) >> 6;
-                const int rcr = (0xcc * cr) >> 6;
-                const int gcr = (-0x68 * cr) >> 6;
-                const int gcb = (-0x32 * cb) >> 6;
-                const int bcb = (0x102 * cb) >> 6;
-                const int r = std::clamp((lum + rcr + 1) >> 1, 0, 255);
-                const int g = std::clamp((lum + gcr + gcb + 1) >> 1, 0, 255);
-                const int b = std::clamp((lum + bcb + 1) >> 1, 0, 255);
-                u8* p = out + (y * 16 + x) * 4;
-                p[0] = (u8)r;
-                p[1] = (u8)g;
-                p[2] = (u8)b;
-                p[3] = 0x80;
-                if (th0 > 0 && r < th0 && g < th0 && b < th0) {
-                    p[0] = p[1] = p[2] = p[3] = 0;
-                } else if (th1 > 0 && r < th1 && g < th1 && b < th1) {
-                    p[3] = 0x40;
+        for (int y = 0; y < 16; y += 2) {
+            for (int x = 0; x < 16; x += 2) {
+                // One chroma pair drives a 2x2 pixel group.
+                const int ci = 256 + (y >> 1) * 8 + (x >> 1);
+                const u8 cbv = raw[ci], crv = raw[ci + 64];
+                const int rcr = L.rcr[crv], gcr = L.gcr[crv], gcb = L.gcb[cbv], bcb = L.bcb[cbv];
+                for (int dy = 0; dy < 2; dy++) {
+                    const int row = (y + dy) * 16 + x;
+                    u8* p = out + row * 4;
+                    for (int dx = 0; dx < 2; dx++, p += 4) {
+                        const int lum = L.lum[raw[row + dx]];
+                        int r = (lum + rcr + 1) >> 1;
+                        int g = (lum + gcr + gcb + 1) >> 1;
+                        int b = (lum + bcb + 1) >> 1;
+                        r = r < 0 ? 0 : (r > 255 ? 255 : r);
+                        g = g < 0 ? 0 : (g > 255 ? 255 : g);
+                        b = b < 0 ? 0 : (b > 255 ? 255 : b);
+                        p[0] = (u8)r;
+                        p[1] = (u8)g;
+                        p[2] = (u8)b;
+                        p[3] = 0x80;
+                        if (th0 > 0 && r < th0 && g < th0 && b < th0) {
+                            p[0] = p[1] = p[2] = p[3] = 0;
+                        } else if (th1 > 0 && r < th1 && g < th1 && b < th1) {
+                            p[3] = 0x40;
+                        }
+                        if (sign) { p[0] ^= 0x80; p[1] ^= 0x80; p[2] ^= 0x80; }
+                    }
                 }
-                if (sign) { p[0] ^= 0x80; p[1] ^= 0x80; p[2] ^= 0x80; }
             }
+        }
         if (ipu.cmd & (1u << 27)) emit_rgb16(out);
         else s.ipu_out_append(out, sizeof(out));
     }
@@ -757,28 +781,6 @@ void System::ipu_write(u32 off, u32 v) {
     if (ipu.busy) {
         logf("[ipu] command %08x written while busy with %08x\n", v, ipu.cmd);
         return;
-    }
-    {
-        static int dbg_cnt[16] = {};
-        static int dbg_tot = 0, dbg_last_log = 0;
-        dbg_tot++;
-        const int t = (int)(v >> 28);
-        if (t == 2 || t == 1 || t == 7 || t == 8) {
-            if (dbg_cnt[t] == 0 || (dbg_cnt[t] >= 4 && dbg_cnt[t] < 10)) {
-                std::fprintf(stderr, "[dbgipu] #%d type=%x cmd=%08x ctrl=%08x in_qw=%u pos=%u out=%u n=%d\n",
-                             dbg_tot, t, v, ipu.ctrl, (u32)(ipu.in.size() / 16), (u32)ipu.pos,
-                             (u32)(ipu.out.size() - ipu.out_pos), dbg_cnt[t]);
-                if (dbg_cnt[t] == 0 || dbg_cnt[t] == 4) {
-                    const u32 avail = (u32)std::min<size_t>(ipu.in.size(), ipu.pos / 8 + 16);
-                    std::fprintf(stderr, "[dbgipu]   bits:");
-                    for (size_t i = ipu.pos / 8; i < avail && i < ipu.pos / 8 + 16; i++)
-                        std::fprintf(stderr, " %02x", ipu.in[i]);
-                    std::fprintf(stderr, "\n");
-                }
-            }
-            dbg_cnt[t]++;
-        }
-        (void)dbg_last_log;
     }
     ipu.cmd = v;
     ipu.ctrl &= ~0xC000u;  // ECD / SCD

@@ -546,9 +546,43 @@ static void exec_one(EeCpu& c, u32 insn, u32 cur, Flow& f) {
 
 }  // namespace
 
+// Small PC history ring for diagnosing guest jumps to bogus addresses.
+// Enabled only by diagnostic tools (manta_autotest), so normal runs pay nothing.
+static const int kPcHistSize = 256;
+static u32 g_pc_hist[kPcHistSize];
+static u32 g_pc_hist_meta[kPcHistSize];
+static u32 g_pc_hist_pos = 0;
+static u32 g_pc_hist_count = 0;
+static bool g_pc_hist_on = false;
+
+void ee_pc_hist_enable(bool on) {
+    g_pc_hist_on = on;
+    g_pc_hist_pos = 0;
+    g_pc_hist_count = 0;
+}
+
+int ee_pc_hist_get(u32* pcs, u32* meta, int max) {
+    if (!pcs || max <= 0) return 0;
+    const u32 n = g_pc_hist_count < (u32)kPcHistSize ? g_pc_hist_count : (u32)kPcHistSize;
+    const int out = ((u32)max < n) ? max : (int)n;
+    const u32 first = (g_pc_hist_pos + (u32)kPcHistSize - n) % (u32)kPcHistSize;
+    for (int i = 0; i < out; i++) {
+        const u32 idx = (first + (u32)(n - (u32)out) + (u32)i) % (u32)kPcHistSize;
+        pcs[i] = g_pc_hist[idx];
+        if (meta) meta[i] = g_pc_hist_meta[idx];
+    }
+    return out;
+}
+
 void ee_step(EeCpu& c) {
     u32 cur = c.pc;
     g_dbg_pc = cur;
+    if (g_pc_hist_on) {
+        g_pc_hist[g_pc_hist_pos] = cur;
+        g_pc_hist_meta[g_pc_hist_pos] = (c.sys->current_thread << 8) | (c.sys->in_irq ? 1u : 0u);
+        g_pc_hist_pos = (g_pc_hist_pos + 1u) % (u32)kPcHistSize;
+        if (g_pc_hist_count < (u32)kPcHistSize) g_pc_hist_count++;
+    }
     if (c.sys->pc_hook) c.sys->pc_hook(c, cur);
     u32 insn = c.sys->bus.read32(cur);
     ee_exec(c, insn, cur);

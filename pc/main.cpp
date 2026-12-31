@@ -11,12 +11,15 @@
 #include "../src/ee/cpu.h"
 #include "../src/version.h"
 #include "window.h"
+#include "launcher.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -35,15 +38,17 @@ extern "C" void manta_jit_writable(bool writable) { (void)writable; }
 namespace {
 
 struct Options {
-    std::string elf, iso, dir, log, screenshot;
+    std::string elf, iso, dir, log, screenshot, save_dir;
     std::vector<std::string> guest_args;
     u32 frames = 0;
     bool no_window = false;
     bool stats = false;
     bool trace = false;
+    bool skip_movies = false;
     std::string config;
     bool fullscreen = false;
     int scale = 0;
+    int renderer = -1;
     u32 jit_size = 16u << 20;
 };
 
@@ -61,11 +66,14 @@ void usage() {
         "  --no-window         run headless (no GUI window)\n"
         "  --frames N          stop after N vblanks\n"
         "  --screenshot FILE   save the last presented frame as a 24-bit BMP\n"
+        "  --skip-movies       tap Start automatically while a video is playing\n"
+        "  --save-dir DIR      memory-card save folder (default: saves next to the program)\n"
         "  --log FILE          write the emulator log to FILE\n"
         "  --stats             print run statistics to stdout\n"
         "  --config FILE       settings file (default: manta.ini next to the program)\n"
         "  --scale N           window size 640x480 times N for this run\n"
         "  --fullscreen        start in full screen for this run\n"
+        "  --renderer NAME     presentation backend for this run: software (GDI) or opengl (WGL)\n"
         "  --trace             verbose log callback to stderr\n"
         "  --jit-size N        recompiler code cache size (AArch64 builds)\n"
         "  --version           print version\n"
@@ -73,7 +81,7 @@ void usage() {
         MANTA_VERSION);
     std::printf(
         "\n"
-        "Resolution, aspect ratio, scaling, frame limit and keys are changed in the window menu.\n"
+        "Resolution, aspect ratio, scaling, renderer, frame limit and keys are changed in the window menu.\n"
         "F11 or Alt+Enter toggles full screen; Esc leaves full screen, then quits.\n");
 }
 
@@ -96,6 +104,23 @@ bool parse_u32(const char* s, u32& out) {
     if (!end || *end) return false;
     out = (u32)v;
     return true;
+}
+
+bool ends_with_ci(const std::string& s, const char* suffix) {
+    const size_t n = std::strlen(suffix);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; i++) {
+        char a = s[s.size() - n + i], b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+bool existing_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return (bool)f;
 }
 
 bool write_bmp(const std::string& path, const std::vector<u32>& px, int w, int h) {
@@ -145,7 +170,7 @@ void write_guest_argv(System& sys, const std::vector<std::string>& args, u32 ptr
 
 }  // namespace
 
-int main(int argc, char** argv) {
+int manta_main(int argc, char** argv) {
     Options opt;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -163,11 +188,13 @@ int main(int argc, char** argv) {
         }
         if (a == "--log" && i + 1 < argc) { opt.log = argv[++i]; continue; }
         if (a == "--screenshot" && i + 1 < argc) { opt.screenshot = argv[++i]; continue; }
+        if (a == "--save-dir" && i + 1 < argc) { opt.save_dir = argv[++i]; continue; }
         if ((a == "--no-window" || a == "--headless")) { opt.no_window = true; continue; }
         if (a == "--config" && i + 1 < argc) { opt.config = argv[++i]; continue; }
         if (a == "--fullscreen") { opt.fullscreen = true; continue; }
         if (a == "--stats") { opt.stats = true; continue; }
         if (a == "--trace") { opt.trace = true; continue; }
+        if (a == "--skip-movies") { opt.skip_movies = true; continue; }
         if (a == "--frames" && i + 1 < argc) {
             u32 v = 0;
             if (!parse_u32(argv[++i], v)) { std::fprintf(stderr, "bad --frames value\n"); return 2; }
@@ -175,6 +202,17 @@ int main(int argc, char** argv) {
             continue;
         }
         if (a == "--scale" && i + 1 < argc) { opt.scale = std::max(1, std::atoi(argv[++i])); continue; }
+        if (a == "--renderer" && i + 1 < argc) {
+            std::string r = argv[++i];
+            for (char& c : r) c = (char)std::tolower((unsigned char)c);
+            if (r == "software" || r == "gdi" || r == "cpu") opt.renderer = 0;
+            else if (r == "opengl" || r == "gl" || r == "wgl") opt.renderer = 1;
+            else {
+                std::fprintf(stderr, "bad --renderer value (expected software or opengl)\n");
+                return 2;
+            }
+            continue;
+        }
         if (a == "--jit-size" && i + 1 < argc) {
             u32 v = 0;
             if (parse_u32(argv[++i], v)) opt.jit_size = std::max<u32>(v, 1u << 20);
@@ -192,16 +230,74 @@ int main(int argc, char** argv) {
         opt.dir = opt.iso;
         opt.iso.clear();
     }
+    // Dragging a game onto the executable (or passing its path directly) works too.
+    if (opt.elf.empty() && opt.iso.empty() && opt.dir.empty() && !opt.guest_args.empty()) {
+        const std::string p = opt.guest_args.front();
+        if (DirDisc::is_directory(p)) {
+            opt.dir = p;
+            opt.guest_args.erase(opt.guest_args.begin());
+        } else if (existing_file(p)) {
+            if (ends_with_ci(p, ".iso") || ends_with_ci(p, ".img") || ends_with_ci(p, ".bin")) {
+                opt.iso = p;
+                opt.guest_args.erase(opt.guest_args.begin());
+            } else if (ends_with_ci(p, ".elf")) {
+                opt.elf = p;
+                opt.guest_args.erase(opt.guest_args.begin());
+            }
+        }
+    }
     if (opt.elf.empty() && opt.iso.empty() && opt.dir.empty()) {
+#ifdef MANTA_GUI_SUBSYSTEM
+        const std::string picked = manta_pc::pick_game_launcher();
+        if (picked.empty()) return 0;
+        if (DirDisc::is_directory(picked)) opt.dir = picked;
+        else opt.iso = picked;
+#else
         usage();
         return 1;
+#endif
     }
     (void)opt.jit_size;
     (void)opt.trace;
 
+    const std::string exe_dir = manta_pc::exe_dir();
+#ifdef MANTA_GUI_SUBSYSTEM
+    // GUI builds have no console; keep a log next to the executable for bug reports.
+    if (opt.log.empty() && !exe_dir.empty()) opt.log = exe_dir + "manta.log";
+#endif
+
     // System holds tens of megabytes (RDRAM, VRAM); keep it off the stack.
     auto sys_holder = std::make_unique<System>();
     System& sys = *sys_holder;
+
+    // Memory-card persistence: a single card image in the save folder. The virtual card
+    // stays in memory and every change is written back through this callback.
+    {
+        std::filesystem::path save_dir;
+        if (!opt.save_dir.empty()) save_dir = std::filesystem::path(opt.save_dir);
+        else if (!exe_dir.empty()) save_dir = std::filesystem::path(exe_dir) / "saves";
+        else save_dir = std::filesystem::path("saves");
+        std::error_code ec;
+        std::filesystem::create_directories(save_dir, ec);
+        const std::string save_file = (save_dir / "mc0.mcs").string();
+        sys.memcard.loader = [save_file](std::vector<u8>& out) {
+            std::ifstream f(save_file, std::ios::binary);
+            if (!f) return false;
+            f.seekg(0, std::ios::end);
+            const std::streamoff n = f.tellg();
+            if (n < 0) return false;
+            f.seekg(0, std::ios::beg);
+            out.resize((size_t)n);
+            if (n && !f.read((char*)out.data(), n)) return false;
+            return true;
+        };
+        sys.memcard.saver = [save_file](const std::vector<u8>& bytes) {
+            std::ofstream f(save_file, std::ios::binary | std::ios::trunc);
+            if (!f) return;
+            if (!bytes.empty()) f.write((const char*)bytes.data(), (std::streamsize)bytes.size());
+            f.flush();
+        };
+    }
     IsoImage iso;
     iso.set_log([&sys](const std::string& line) { sys.log += line; });
     DirDisc dir;
@@ -215,23 +311,30 @@ int main(int argc, char** argv) {
         std::ofstream f(opt.log, std::ios::binary);
         if (f) f.write(sys.log.data(), (std::streamsize)sys.log.size());
     };
+    // Keep the established English diagnostics on stderr (tests and logs depend on
+    // them) and show a friendlier message box for the GUI build.
+    auto report_error = [&](const std::string& console_msg, const std::string& gui_msg) {
+        std::fprintf(stderr, "manta: %s\n", console_msg.c_str());
+        flush_early_log();
+        manta_pc::show_error(gui_msg);
+    };
 
     if (!opt.iso.empty()) {
         if (!iso.open(opt.iso)) {
-            std::fprintf(stderr, "manta: ISO error: %s\n", iso.error().c_str());
-            flush_early_log();
+            report_error("ISO error: " + iso.error(),
+                         "Не удалось открыть образ диска:\n" + iso.error());
             return 1;
         }
         std::string boot = iso.boot_elf_path();
         if (boot.empty()) {
-            std::fprintf(stderr, "manta: cannot boot from ISO: %s\n",
-                         iso.error().empty() ? "no boot path in SYSTEM.CNF" : iso.error().c_str());
-            flush_early_log();
+            const std::string why = iso.error().empty() ? "no boot path in SYSTEM.CNF" : iso.error();
+            report_error("cannot boot from ISO: " + why,
+                         "Не удалось определить загрузочный файл в образе:\n" + why);
             return 1;
         }
         if (!iso.load_file(boot, elf_data)) {
-            std::fprintf(stderr, "manta: cannot load %s from ISO: %s\n", boot.c_str(), iso.error().c_str());
-            flush_early_log();
+            report_error("cannot load " + boot + " from ISO: " + iso.error(),
+                         "Не удалось загрузить " + boot + " из образа:\n" + iso.error());
             return 1;
         }
         guest_argv0 = boot;
@@ -248,11 +351,13 @@ int main(int argc, char** argv) {
         dir.root = opt.dir;
         std::string boot = dir.boot_path();
         if (boot.empty()) {
-            std::fprintf(stderr, "manta: %s/SYSTEM.CNF has no BOOT2 entry\n", opt.dir.c_str());
+            report_error(opt.dir + "/SYSTEM.CNF has no BOOT2 entry",
+                         "В папке нет SYSTEM.CNF с записью BOOT2:\n" + opt.dir);
             return 1;
         }
         if (!dir.read(boot, elf_data)) {
-            std::fprintf(stderr, "manta: cannot load %s from %s\n", boot.c_str(), opt.dir.c_str());
+            report_error("cannot load " + boot + " from " + opt.dir,
+                         "Не удалось загрузить " + boot + " из папки:\n" + opt.dir);
             return 1;
         }
         guest_argv0 = boot;
@@ -267,7 +372,8 @@ int main(int argc, char** argv) {
         };
     } else {
         if (!read_file(opt.elf, elf_data)) {
-            std::fprintf(stderr, "manta: cannot read %s\n", opt.elf.c_str());
+            report_error("cannot read " + opt.elf,
+                         "Не удалось прочитать ELF-файл:\n" + opt.elf);
             return 1;
         }
         size_t slash = opt.elf.find_last_of("/\\");
@@ -276,7 +382,8 @@ int main(int argc, char** argv) {
 
     u32 entry = 0, gp = 0;
     if (!elf_load_image(sys, elf_data.data(), elf_data.size(), entry, gp)) {
-        std::fprintf(stderr, "manta: failed to load ELF\n%s", sys.log.c_str());
+        report_error("failed to load ELF\n" + sys.log,
+                     "Не удалось загрузить ELF-образ:\n" + sys.log);
         return 1;
     }
     if (opt.trace) {
@@ -295,18 +402,16 @@ int main(int argc, char** argv) {
 
     // Attempt to initialise the recompiler (only succeeds on AArch64 builds).
     ee_jit_init(16u << 20);
+    sys.pad.skip_movies = opt.skip_movies;
 
     auto t0 = std::chrono::steady_clock::now();
 
     WindowOptions wo;
     wo.config = opt.config;
-    if (wo.config.empty()) {
-        const std::string exe = argc > 0 ? argv[0] : "";
-        const size_t slash = exe.find_last_of("/\\");
-        wo.config = (slash == std::string::npos ? std::string() : exe.substr(0, slash + 1)) + "manta.ini";
-    }
+    if (wo.config.empty()) wo.config = exe_dir + "manta.ini";
     wo.scale = opt.scale;
     wo.fullscreen = opt.fullscreen;
+    wo.renderer = opt.renderer;
     wo.frames = opt.frames;
     if (!opt.no_window && run_window(sys, wo)) {
         sys.gs_present();
@@ -347,3 +452,7 @@ int main(int argc, char** argv) {
     if (opt.trace) std::fprintf(stderr, "manta: exit_requested=%d exit_code=%d halt=%d\n", sys.exit_requested ? 1 : 0, sys.exit_code, sys.halt_cpu ? 1 : 0);
     return sys.exit_requested ? (sys.exit_code & 0xFF) : (sys.halt_cpu ? 1 : 0);
 }
+
+#ifndef MANTA_GUI_SUBSYSTEM
+int main(int argc, char** argv) { return manta_main(argc, argv); }
+#endif

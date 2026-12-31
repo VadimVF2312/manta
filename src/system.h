@@ -95,7 +95,6 @@ struct Ipu {
     } st, saved;
     size_t saved_pos = 0;
     u64 commands = 0;
-    u64 csc_frames = 0;  // temporary diagnostic counter
 };
 
 struct Gs {
@@ -216,6 +215,10 @@ struct Sif {
     char iop_version[5] = {'2', '8', '0', '0', 0};
     // Synthetic module IDs handed out by LOADFILE module-load RPCs (real IOP IDs are > 0).
     u32 next_module_id = 1;
+    // Synthetic IOP heap handed out by the system service SID 0x80000003 (rpc 1 alloc /
+    // rpc 2 free). The addresses are opaque to the EE and only passed back to IOP RPCs,
+    // so a bump allocator above the fixed synthetic IOP buffers is sufficient.
+    u32 iop_heap_next = 0x00300000u;
     // Extended FILEIO (SID 0x80000001) async client used by some games. RPC 0xFF sends
     // the EE address of a completion block (the version handshake still returns the IOP
     // version in the RPC reply). Operations reply non-zero and later complete through a
@@ -227,6 +230,10 @@ struct Sif {
         u64 pos = 0;
         u64 size = 0;
         u32 flags = 0;
+        // When the path is not on the disc itself but inside the currently loaded DI
+        // archive (.IMG), reads are served from that archive at image_base + pos.
+        bool in_image = false;
+        u64 image_base = 0;
     };
     std::vector<FileIoFd> fileio_fds;
     struct PendingFileIo {
@@ -245,7 +252,7 @@ struct Sif {
         u32 flag = 0, type = 0;
         u32 zipped = 0, unzipped = 0;
         u64 offset = 0;
-        u32 handle = 0;         // 0x400 | entry index
+        u32 handle = 0;         // 0x400 + entry index
     };
     struct DareState {
         bool loaded = false;
@@ -274,6 +281,10 @@ struct GuestPadState {  // not "PadState": libnx owns that name
     u16 buttons = 0;    // active-high pressed buttons using the PAD_* bit layout
     u8 rx = 0x80, ry = 0x80, lx = 0x80, ly = 0x80;
     u32 modver = 0x0306;
+    // Optional auto-skip of video playback: tap Start while the IPU is decoding.
+    bool skip_movies = false;
+    u64 movie_last_cmds = 0, movie_until = 0, movie_next_tap = 0, movie_hold_until = 0;
+    u16 movie_buttons = 0;
 };
 
 // EE kernel thread status values (guest-visible THS_* values)
@@ -387,6 +398,39 @@ struct System {
     std::function<bool(const std::string&, u64, u64, std::vector<u8>&)> file_range_loader;
     // Optional file size lookup for SEEK_END and short-read handling.
     std::function<bool(const std::string&, u64&)> file_size_loader;
+    // Synthetic PS2 memory card (XMCSERV/XMCMAN HLE). The card is a small virtual
+    // filesystem; persistence is delegated to the frontend through load/save callbacks.
+    struct MemCardEntry {
+        u32 id = 0;
+        std::string path;       // normalized absolute path, e.g. "/BESLES-51234/icon.sys"
+        bool is_dir = false;
+        u32 attr = 0;           // sceMcFileAttr* mode bits
+        u8 created[8]{}, modified[8]{};
+        std::vector<u8> data;
+    };
+    struct MemCardHandle {
+        bool used = false;
+        u32 entry_id = 0;
+        u32 pos = 0;
+        bool readable = false, writable = false;
+        bool is_dir = false;
+    };
+    struct MemCardState {
+        bool loaded = false;
+        bool formatted = true;
+        std::string cwd = "/";
+        u32 next_id = 1;
+        std::vector<MemCardEntry> entries;
+        std::vector<MemCardHandle> handles;
+        // Enumeration state for GETDIR continuation calls (mode bit 0).
+        bool enum_valid = false;
+        std::string enum_dir, enum_pattern;
+        size_t enum_pos = 0;
+        std::function<bool(std::vector<u8>&)> loader;
+        std::function<void(const std::vector<u8>&)> saver;
+    } memcard;
+    void memcard_ensure_loaded();
+    void memcard_persist();
     // Interrupt dispatch state
     std::vector<IrqFrame> irq_frames;
     // User contexts suspended while a guest-installed syscall handler (SetSyscall) runs.
@@ -404,9 +448,6 @@ struct System {
     u64 vblank_period = 2460060;  // 147.456 MHz bus clock / 59.94 Hz
     u32 slice_budget = 0x4000;
     // Diagnostic ring of the most recent DMAtags processed (used by the diag harness).
-    struct DmaTagDbg { u32 ch = 0, tadr = 0, madr = 0, qwc = 0, id = 0; u64 lo = 0, hi = 0; };
-    DmaTagDbg dma_dbg[32]{};
-    u32 dma_dbg_seq = 0;
     std::string kput_buf;
     std::string log;
     std::vector<std::string> recent_prints;
@@ -513,6 +554,7 @@ struct System {
     void start_main(u32 pc, u32 gp, u32 sp, u32 a0 = 0);
     // Reset kernel state and start `entry` with ps2sdk-compatible args (ExecPS2).
     void exec_ps2(u32 entry, u32 gp, int argc, u32 argv_ptr);
+    void exec_ps2_args(u32 entry, u32 gp, const std::vector<std::string>& args);
     void run_slice();
     void run_forever(u32 max_frames = 0);
     void handle_stop();

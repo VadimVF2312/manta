@@ -58,7 +58,10 @@ void init_offsets() {
 }
 
 // ---------------------------------------------------------------- block cache / code buffer
-constexpr u32 kHashBits = 16;
+// The hash table is deliberately much larger than the number of blocks that fit in the
+// code buffer: dropping table entries while the code buffer still contains old code makes
+// the emitter waste the buffer on retranslations.
+constexpr u32 kHashBits = 18;
 constexpr u32 kHashSize = 1u << kHashBits;
 struct BlockEntry {
     u32 pc;
@@ -71,6 +74,7 @@ struct JitState {
     u32 used = 0;
     bool ready = false;
     u32 count = 0;
+    u32 resets = 0;
     BlockEntry table[kHashSize];
 };
 JitState g_jit;
@@ -79,6 +83,15 @@ u32 g_issued = 0;  // number of blocks compiled (diagnostics)
 void hash_reset() {
     for (u32 i = 0; i < kHashSize; i++) { g_jit.table[i].pc = 0xFFFFFFFFu; g_jit.table[i].off = 0; }
     g_jit.count = 0;
+}
+
+// Reclaim the whole code buffer: forget every translated block and start emitting at
+// offset 0 again. Only called from the dispatcher (never while generated code is running),
+// so the old code is dead the moment the table is cleared.
+void cache_reclaim() {
+    g_jit.used = 0;
+    g_jit.resets++;
+    hash_reset();
 }
 static inline u32 hash_index(u32 pc) {
     u32 h = pc * 0x9E3779B1u;
@@ -95,7 +108,6 @@ bool hash_lookup(u32 pc, u32& off) {
     return false;
 }
 void hash_insert(u32 pc, u32 off) {
-    if (g_jit.count * 4 >= kHashSize * 3) hash_reset();  // keep probing fast; code is recompiled lazily
     u32 i = hash_index(pc);
     for (u32 n = 0; n < kHashSize; n++) {
         BlockEntry& en = g_jit.table[i];
@@ -741,7 +753,9 @@ u8* translate_block(EeCpu* cpu, u32 start, u8* buf, size_t cap, size_t* out_len)
 bool translate_at(EeCpu* c, u32 pc, u32& off) {
     if (hash_lookup(pc, off)) return true;
     if (!g_jit.ready) return false;
-    if (g_jit.used + kMaxBlockBytes > g_jit.size) return false;
+    // Reclaim the code buffer when it is full or the table is getting crowded. This must
+    // happen before translating so hash_insert() is guaranteed to find an empty slot.
+    if (g_jit.used + kMaxBlockBytes > g_jit.size || g_jit.count * 4 >= kHashSize * 3) cache_reclaim();
     size_t len = 0;
     u8* base = g_jit.rw + g_jit.used;
     u8* end = translate_block(c, pc, base, kMaxBlockBytes, &len);
@@ -787,6 +801,7 @@ void ee_jit_flush() {
 void ee_jit_reset() {
     hash_reset();
     g_jit.used = 0;
+    g_jit.resets = 0;
     g_issued = 0;
 }
 
@@ -870,3 +885,4 @@ extern "C" bool ee_jit_lookup(u32 pc, u32* off) {
     return true;
 }
 extern "C" u32 ee_jit_issued_count() { return g_issued; }
+extern "C" u32 ee_jit_cache_reclaims() { return g_jit.resets; }

@@ -7,6 +7,8 @@
 #include "../system.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 namespace {
 
@@ -307,12 +309,6 @@ Surface trx_src_surface(const Gs& g) {
 // Host -> VRAM. Pixels form one continuous stream, so CT24 pixels may straddle quadwords.
 void trx_feed_qword(System& s, u64 q) {
     Gs& g = s.gs;
-    static int dbg_feed = 0;
-    if (dbg_feed < 3) {
-        dbg_feed++;
-        std::fprintf(stderr, "[dbgtrx] feed q=%016llx active=%d dir=%u px=%u py=%u w=%u h=%u\n",
-                     (unsigned long long)q, g.trx_active ? 1 : 0, (u32)g.trxdir, g.trx_px, g.trx_py, g.trx_w, g.trx_h);
-    }
     const Surface d = trx_dest_surface(g);
     const u32 bits = d.fmt->bits;
     const u32 mask = bits == 32 ? 0xFFFFFFFFu : (1u << bits) - 1u;
@@ -393,6 +389,92 @@ void System::gs_reset() {
 
 namespace {
 
+// Row-hoisted view of a VRAM surface. The common 32/16-bit formats keep the
+// offset-table row pointer and vertical page base in registers, avoiding the
+// generic format switch and page arithmetic on every pixel.
+struct RowSurf {
+    const Surface* su = nullptr;
+    const Format* f = nullptr;
+    const u16* off = nullptr;
+    u32 row_base = 0;
+    u32 kind = 3;  // 0: 32-bit store/32-bit pixel, 1: 32-bit store/24-bit pixel, 2: 16-bit, 3: generic
+    u32 log_w = 6, page_mask = 63, log_h = 5, page_h_mask = 31;
+
+    void init(const Surface& s) {
+        su = &s;
+        f = s.fmt;
+        log_w = f->log_w;
+        page_mask = f->page_w - 1;
+        log_h = f->log_h;
+        page_h_mask = f->page_h - 1;
+        if (f->store == 32 && f->bits == 32 && f->shift == 0) kind = 0;
+        else if (f->store == 32 && f->bits == 24 && f->shift == 0) kind = 1;
+        else if (f->store == 16 && f->bits == 16 && f->shift == 0) kind = 2;
+        else kind = 3;
+    }
+    inline void set_row(u32 y) {
+        off = f->offset.data() + ((y & page_h_mask) << log_w);
+        row_base = su->base + (y >> log_h) * su->pages * 8192u;
+    }
+    inline u32 addr_generic(u32 x, u32& unit) const {
+        unit = off[x & page_mask];
+        return (row_base + (x >> log_w) * 8192u + ((unit << f->log_store) >> 3)) & kVramMask;
+    }
+    inline u32 read_raw(const Gs& g, u32 x) const {
+        if (kind <= 1) {
+            const u32 a = (row_base + ((x >> 6) << 13) + ((u32)off[x & 63] << 2)) & kVramMask;
+            const u32 v = rd32(g.vram + a);
+            return kind == 1 ? (v & 0xFFFFFFu) : v;
+        }
+        if (kind == 2) {
+            const u32 a = (row_base + ((x >> 6) << 13) + ((u32)off[x & 63] << 1)) & kVramMask;
+            return rd16(g.vram + a);
+        }
+        u32 unit;
+        const u32 a = addr_generic(x, unit);
+        if (f->store == 32) {
+            const u32 v = rd32(g.vram + a);
+            return f->bits == 32 ? v : (v >> f->shift) & ((1u << f->bits) - 1u);
+        }
+        if (f->store == 16) return rd16(g.vram + a);
+        if (f->store == 8) return g.vram[a];
+        return (g.vram[a] >> ((unit & 1u) * 4u)) & 0xFu;
+    }
+    inline void write_raw(Gs& g, u32 x, u32 raw) const {
+        if (kind == 0) {
+            const u32 a = (row_base + ((x >> 6) << 13) + ((u32)off[x & 63] << 2)) & kVramMask;
+            wr32(g.vram + a, raw);
+            return;
+        }
+        if (kind == 1) {
+            const u32 a = (row_base + ((x >> 6) << 13) + ((u32)off[x & 63] << 2)) & kVramMask;
+            wr32(g.vram + a, (rd32(g.vram + a) & 0xFF000000u) | (raw & 0xFFFFFFu));
+            return;
+        }
+        if (kind == 2) {
+            const u32 a = (row_base + ((x >> 6) << 13) + ((u32)off[x & 63] << 1)) & kVramMask;
+            wr16(g.vram + a, (u16)raw);
+            return;
+        }
+        u32 unit;
+        const u32 a = addr_generic(x, unit);
+        if (f->store == 32) {
+            if (f->bits != 32) {
+                const u32 mask = ((1u << f->bits) - 1u) << f->shift;
+                raw = (rd32(g.vram + a) & ~mask) | ((raw << f->shift) & mask);
+            }
+            wr32(g.vram + a, raw);
+        } else if (f->store == 16) {
+            wr16(g.vram + a, (u16)raw);
+        } else if (f->store == 8) {
+            g.vram[a] = (u8)raw;
+        } else {
+            const u32 sh = (unit & 1u) * 4u;
+            g.vram[a] = (u8)((g.vram[a] & ~(0xFu << sh)) | ((raw & 0xFu) << sh));
+        }
+    }
+};
+
 // Texture state decoded once per primitive.
 struct Sampler {
     Surface su;
@@ -400,6 +482,13 @@ struct Sampler {
     bool indexed = false;
     int tw = 1, th = 1;
     struct Axis { u32 mode; int size, lo, hi; } au{}, av{};
+
+    // Pre-decoded state for the fast per-pixel sampler (kind 9 = generic fallback).
+    u32 kind = 9;
+    u32 raw_shift = 0, raw_mask = 0xFFFFFFFFu;
+    u32 texa_lo = 0, texa_hi = 0;
+    bool aem = false;
+    u32 clut_base = 0;
 
     Sampler() = default;
     Sampler(const Gs& g, u64 tex0, u32 ctx) {
@@ -413,6 +502,25 @@ struct Sampler {
         const u64 cl = g.clamp[ctx];
         au = {(u32)(cl & 3), tw, (int)((cl >> 4) & 0x3FF), (int)((cl >> 14) & 0x3FF)};
         av = {(u32)((cl >> 2) & 3), th, (int)((cl >> 24) & 0x3FF), (int)((cl >> 34) & 0x3FF)};
+        texa_lo = (u32)(g.texa & 0xFFu) << 24;
+        texa_hi = (u32)((g.texa >> 32) & 0xFFu) << 24;
+        aem = (g.texa & 0x8000u) != 0;
+        const Format& f = *su.fmt;
+        if (!indexed) {
+            if (f.shift == 0 && f.store == 32 && f.bits == 32) kind = 0;
+            else if (f.shift == 0 && f.store == 32 && f.bits == 24) kind = 1;
+            else if (f.store == 16 && f.bits == 16) kind = 2;
+            else kind = 9;
+        } else {
+            const bool c16 = cpsm >= 2;
+            clut_base = c16 ? csa * 16u : (csa & 15u) * 16u;
+            raw_shift = f.shift;
+            raw_mask = (1u << f.bits) - 1u;
+            if (f.store == 8) kind = 3;
+            else if (f.store == 4) kind = 4;
+            else if (f.store == 32) kind = 5;
+            else kind = 9;
+        }
     }
     static int wrap(int c, const Axis& a) {
         switch (a.mode) {
@@ -422,6 +530,46 @@ struct Sampler {
             default: c = (c & a.lo) | a.hi; break;                       // REGION_REPEAT (mask, fix)
         }
         return c & 2047;
+    }
+    inline u32 expand16(u32 raw) const {
+        const u32 rgb = ((raw & 0x1Fu) << 3) | ((raw & 0x3E0u) << 6) | ((raw & 0x7C00u) << 9);
+        if (raw & 0x8000u) return rgb | texa_hi;
+        if (aem && rgb == 0) return 0;
+        return rgb | texa_lo;
+    }
+    inline u32 lookup_clut(const Gs& g, u32 raw) const {
+        if (cpsm < 2) {
+            const u32 k = (clut_base + raw) & 255u;
+            const u32 c = (u32)g.clut[k] | ((u32)g.clut[k + 256] << 16);
+            if (cpsm == 0) return c;
+            const u32 rgb = c & 0xFFFFFFu;
+            if (aem && rgb == 0) return 0;
+            return rgb | texa_lo;
+        }
+        return expand16(g.clut[(clut_base + raw) & 511u]);
+    }
+    // Specialized form of fetch() for the common direct/indexed texture formats.
+    inline u32 fetch_fast(const System& s, int u, int v) const {
+        if (kind == 9) return fetch(s, u, v);
+        const Gs& g = s.gs;
+        const u32 uu = (u32)wrap(u, au), vv = (u32)wrap(v, av);
+        const Format& f = *su.fmt;
+        const u32 unit = f.offset[((size_t)(vv & (f.page_h - 1)) << f.log_w) + (uu & (f.page_w - 1))];
+        const u32 page = (vv >> f.log_h) * su.pages + (uu >> f.log_w);
+        const u32 a = (su.base + page * 8192u + ((unit << f.log_store) >> 3)) & kVramMask;
+        const u8* vr = g.vram;
+        switch (kind) {
+            case 0: return rd32(vr + a);
+            case 1: {
+                const u32 raw = rd32(vr + a) & 0xFFFFFFu;
+                if (aem && raw == 0) return 0;
+                return raw | texa_lo;
+            }
+            case 2: return expand16(rd16(vr + a));
+            case 3: return lookup_clut(g, vr[a]);
+            case 4: return lookup_clut(g, (vr[a] >> ((unit & 1u) * 4u)) & 15u);
+            default: return lookup_clut(g, (rd32(vr + a) >> raw_shift) & raw_mask);
+        }
     }
     u32 fetch(const System& s, int u, int v) const {
         const Gs& g = s.gs;
@@ -452,23 +600,71 @@ struct Blender {
     u32 a = 0, b = 0, c = 0, d = 0;
     s32 fix = 0;
     bool clamp = true;
+    int mode = 0;  // 1: (Cs-Cd)*As+Cd, 2: (Cs-Cd)*Ad+Cd, 3: Cs*As+Cd, 4: Cs*Ad+Cd, 0: generic
 
     Blender() = default;
     Blender(u64 alpha, bool colclamp)
         : a((u32)(alpha & 3)), b((u32)((alpha >> 2) & 3)), c((u32)((alpha >> 4) & 3)), d((u32)((alpha >> 6) & 3)),
-          fix((s32)((alpha >> 32) & 0xFF)), clamp(colclamp) {}
+          fix((s32)((alpha >> 32) & 0xFF)), clamp(colclamp) {
+        if (a == 0 && b == 1 && c == 0 && d == 1) mode = 1;
+        else if (a == 0 && b == 1 && c == 1 && d == 1) mode = 2;
+        else if (a == 0 && b == 2 && c == 0 && d == 1) mode = 3;
+        else if (a == 0 && b == 2 && c == 1 && d == 1) mode = 4;
+    }
 
-    u32 operator()(u32 src, u32 dst) const {
-        const u32 color[4] = {src, dst, 0, 0};
-        const s32 factor[4] = {(s32)(src >> 24), (s32)(dst >> 24), fix, 0};
-        const u32 ca = color[a], cb = color[b], cd = color[d];
-        const s32 f = factor[c];
-        u32 out = src & 0xFF000000u;
-        for (int sh = 0; sh < 24; sh += 8) {
-            const s32 v = ((((s32)((ca >> sh) & 0xFF) - (s32)((cb >> sh) & 0xFF)) * f) >> 7) + (s32)((cd >> sh) & 0xFF);
-            out |= (u32)(clamp ? std::clamp(v, 0, 255) : (v & 0xFF)) << sh;
+    static inline u32 clamp_chan(s32 v, bool cl) {
+        if (cl) return (u32)(v < 0 ? 0 : (v > 255 ? 255 : v));
+        return (u32)v & 0xFFu;
+    }
+
+    // ((ca - cb) * f >> 7) + cc applied to three colour channels.
+    template <bool kClamp>
+    static inline u32 tris(u32 ca, u32 cb, u32 cc, s32 f) {
+        const s32 r = (((s32)(ca & 0xFFu) - (s32)(cb & 0xFFu)) * f >> 7) + (s32)(cc & 0xFFu);
+        const s32 g = (((s32)((ca >> 8) & 0xFFu) - (s32)((cb >> 8) & 0xFFu)) * f >> 7) + (s32)((cc >> 8) & 0xFFu);
+        const s32 bl = (((s32)((ca >> 16) & 0xFFu) - (s32)((cb >> 16) & 0xFFu)) * f >> 7) + (s32)((cc >> 16) & 0xFFu);
+        auto cl = [](s32 v) -> u32 {
+            if (kClamp) return (u32)(v < 0 ? 0 : (v > 255 ? 255 : v));
+            return (u32)v & 0xFFu;
+        };
+        return cl(r) | (cl(g) << 8) | (cl(bl) << 16);
+    }
+
+    inline u32 operator()(u32 src, u32 dst) const {
+        const u32 rgb_a = src & 0xFFFFFFu;
+        u32 out_rgb;
+        switch (mode) {
+            case 1: {
+                const s32 f = (s32)(src >> 24);
+                out_rgb = clamp ? tris<true>(src, dst, dst, f) : tris<false>(src, dst, dst, f);
+                break;
+            }
+            case 2: {
+                const s32 f = (s32)(dst >> 24);
+                out_rgb = clamp ? tris<true>(src, dst, dst, f) : tris<false>(src, dst, dst, f);
+                break;
+            }
+            case 3: {
+                const s32 f = (s32)(src >> 24);
+                out_rgb = clamp ? tris<true>(src, 0, dst, f) : tris<false>(src, 0, dst, f);
+                break;
+            }
+            case 4: {
+                const s32 f = (s32)(dst >> 24);
+                out_rgb = clamp ? tris<true>(src, 0, dst, f) : tris<false>(src, 0, dst, f);
+                break;
+            }
+            default: {
+                const u32 ca = a == 0 ? src : (a == 1 ? dst : 0u);
+                const u32 cb = b == 0 ? src : (b == 1 ? dst : 0u);
+                const u32 cd = d == 0 ? src : (d == 1 ? dst : 0u);
+                const s32 f = c == 0 ? (s32)(src >> 24) : c == 1 ? (s32)(dst >> 24) : c == 2 ? fix : 0;
+                out_rgb = clamp ? tris<true>(ca, cb, cd, f) : tris<false>(ca, cb, cd, f);
+                break;
+            }
         }
-        return out;
+        (void)rgb_a;
+        return (src & 0xFF000000u) | out_rgb;
     }
 };
 
@@ -513,9 +709,11 @@ struct Fragment {
 struct Pipeline {
     u32 attr = 0, mask = 0, tfx = 0, zmax = 0;
     u64 test = 0;
-    bool tcc = false, z_write = false, fba = false;
+    bool tcc = false, z_write = false, fba = false, use_z = false;
     float tw = 1, th = 1;
+    s32 fog_r = 0, fog_g = 0, fog_b = 0;
     Surface fb, zs;
+    RowSurf fb_row, zs_row;
     Sampler tex;
     Blender blend;
 
@@ -525,14 +723,20 @@ struct Pipeline {
         const u32 ctx = (attr >> 9) & 1u;
         const u64 frame_reg = gs.frame[ctx], zbuf = gs.zbuf[ctx], tex0 = gs.tex0[ctx];
         fb = frame_surface(frame_reg);
+        fb_row.init(fb);
         mask = (u32)(frame_reg >> 32);  // FBMSK: 1 bits keep the old value
         test = gs.test[ctx];
         fba = (gs.fba[ctx] & 1ull) != 0;
+        fog_r = (s32)(gs.fogcol & 0xFFu);
+        fog_g = (s32)((gs.fogcol >> 8) & 0xFFu);
+        fog_b = (s32)((gs.fogcol >> 16) & 0xFFu);
         if (test & (1ull << 16)) {
+            use_z = true;
             zs = surface_bp((u32)(zbuf & 0x1FFull) << 5, (u32)((frame_reg >> 16) & 0x3Full),
                             0x30u | (u32)((zbuf >> 24) & 0xFull));
             zmax = zs.fmt->bits == 32 ? 0xFFFFFFFFu : (1u << zs.fmt->bits) - 1u;
             z_write = !(zbuf & (1ull << 32));
+            zs_row.init(zs);
         }
         if (attr & 0x10u) {
             tex = Sampler(gs, tex0, ctx);
@@ -542,6 +746,10 @@ struct Pipeline {
             tfx = (u32)((tex0 >> 35) & 3ull);
         }
         blend = Blender(gs.alpha[ctx], (gs.colclamp & 1ull) != 0);
+    }
+    inline void set_row(u32 y) {
+        fb_row.set_row(y);
+        if (use_z) zs_row.set_row(y);
     }
 };
 
@@ -570,11 +778,10 @@ bool alpha_test(u64 test, u32 pa, bool& write_fb, bool& write_z, bool& rgb_only)
     return true;
 }
 
-void shade_pixel(System& s, const Pipeline& p, const Fragment& f) {
+void shade_pixel(System& s, Pipeline& p, const Fragment& f) {
     Gs& gs = s.gs;
     const u32 attr = p.attr;
-    const u32 x = (u32)f.x, y = (u32)f.y;
-    const Surface& fb = p.fb;
+    const u32 x = (u32)f.x;
 
     s32 cr = (s32)clamp_u8(f.r), cg = (s32)clamp_u8(f.g), cb = (s32)clamp_u8(f.b), ca = (s32)clamp_u8(f.a);
 
@@ -582,20 +789,14 @@ void shade_pixel(System& s, const Pipeline& p, const Fragment& f) {
         int uu, vv;
         // The small bias keeps exact texel boundaries from rounding down.
         if (attr & 0x100u) {  // FST: UV coordinates
-            uu = (int)floorf(f.u / 16.0f + 1.0f / 256.0f);
-            vv = (int)floorf(f.v / 16.0f + 1.0f / 256.0f);
+            uu = (int)floorf(f.u * (1.0f / 16.0f) + 1.0f / 256.0f);
+            vv = (int)floorf(f.v * (1.0f / 16.0f) + 1.0f / 256.0f);
         } else {
             const float invq = f.q != 0.0f ? 1.0f / f.q : 0.0f;
             uu = (int)floorf(std::clamp(f.s * invq * p.tw + 1.0f / 256.0f, -1e6f, 1e6f));
             vv = (int)floorf(std::clamp(f.t * invq * p.th + 1.0f / 256.0f, -1e6f, 1e6f));
         }
-        const u32 tex = p.tex.fetch(s, uu, vv);
-        static int dbg_tex = 0;
-        if (dbg_tex < 12) {
-            dbg_tex++;
-            std::fprintf(stderr, "[dbgtex] attr=%03x f=(%d,%d) uu=%d vv=%d s=%f t=%f q=%f tex=%08x tex0=%016llx\n",
-                         attr, f.x, f.y, uu, vv, f.s, f.t, f.q, tex, (unsigned long long)gs.tex0[0]);
-        }
+        const u32 tex = p.tex.fetch_fast(s, uu, vv);
         const s32 tr = (s32)(tex & 0xFFu), tg = (s32)((tex >> 8) & 0xFFu), tb = (s32)((tex >> 16) & 0xFFu);
         const s32 ta = (s32)(tex >> 24);
         const u32 tfx = p.tfx;
@@ -604,54 +805,83 @@ void shade_pixel(System& s, const Pipeline& p, const Fragment& f) {
             if (p.tcc) ca = ta;
         } else {         // MODULATE, HIGHLIGHT, HIGHLIGHT2
             const s32 add = tfx >= 2 ? ca : 0;
-            cr = std::min(255, ((cr * tr) >> 7) + add);
-            cg = std::min(255, ((cg * tg) >> 7) + add);
-            cb = std::min(255, ((cb * tb) >> 7) + add);
-            if (p.tcc) ca = tfx == 0 ? std::min(255, (ca * ta) >> 7) : tfx == 2 ? std::min(255, ca + ta) : ta;
+            const s32 r = ((cr * tr) >> 7) + add;
+            const s32 g = ((cg * tg) >> 7) + add;
+            const s32 b = ((cb * tb) >> 7) + add;
+            cr = r > 255 ? 255 : r;
+            cg = g > 255 ? 255 : g;
+            cb = b > 255 ? 255 : b;
+            if (p.tcc) {
+                if (tfx == 0) { const s32 a = (ca * ta) >> 7; ca = a > 255 ? 255 : a; }
+                else if (tfx == 2) { const s32 a = ca + ta; ca = a > 255 ? 255 : a; }
+                else ca = ta;
+            }
         }
     }
 
     if (attr & 0x20u) {  // FGE
         const s32 F = (s32)clamp_u8(f.fog);
-        const s32 fr = (s32)(gs.fogcol & 0xFFu), fg = (s32)((gs.fogcol >> 8) & 0xFFu), fbl = (s32)((gs.fogcol >> 16) & 0xFFu);
-        cr = (F * cr + (256 - F) * fr) >> 8;
-        cg = (F * cg + (256 - F) * fg) >> 8;
-        cb = (F * cb + (256 - F) * fbl) >> 8;
+        cr = (F * cr + (256 - F) * p.fog_r) >> 8;
+        cg = (F * cg + (256 - F) * p.fog_g) >> 8;
+        cb = (F * cb + (256 - F) * p.fog_b) >> 8;
     }
-    u32 color = (u32)std::min(cr, 255) | ((u32)std::min(cg, 255) << 8) | ((u32)std::min(cb, 255) << 16) | ((u32)ca << 24);
+    if (cr > 255) cr = 255;
+    if (cg > 255) cg = 255;
+    if (cb > 255) cb = 255;
+    if (ca > 255) ca = 255;
+    u32 color = (u32)cr | ((u32)cg << 8) | ((u32)cb << 16) | ((u32)ca << 24);
 
     const u64 test = p.test;
     bool write_fb = true, write_z = true, rgb_only = false;
 
-    if (!alpha_test(test, (u32)ca, write_fb, write_z, rgb_only)) return;
-
-    const u32 dst_raw = surf_get_raw(s, fb, x, y);
-    const u32 dst = raw_to_rgba8(dst_raw, fb.psm, fb.bpp);
-    if ((test & (1ull << 14)) && fb.psm != 0x01 && fb.psm != 0x31) {  // destination alpha test
-        if ((dst >> 31) != (u32)((test >> 15) & 1ull)) return;
+    if (test & 1ull) {
+        if (!alpha_test(test, (u32)ca, write_fb, write_z, rgb_only)) return;
     }
 
-    if (test & (1ull << 16)) {  // depth test
-        const Surface& zs = p.zs;
+    const bool blend_on = (attr & 0x40u) && (!gs.pabe || (color >> 31));
+    const u32 mask = p.mask | (rgb_only ? 0xFF000000u : 0u);
+    const bool date = (test & (1ull << 14)) && p.fb.psm != 0x01 && p.fb.psm != 0x31;
+    const bool need_dst = date || (write_fb && (blend_on || mask != 0));
+    u32 dst = 0;
+    if (need_dst) {
+        const u32 dst_raw = p.fb_row.read_raw(gs, x);
+        if (p.fb_row.kind == 0) dst = dst_raw;
+        else if (p.fb_row.kind == 1) dst = dst_raw | 0x80000000u;
+        else if (p.fb_row.kind == 2)
+            dst = ((dst_raw & 0x1Fu) << 3) | ((dst_raw & 0x3E0u) << 6) | ((dst_raw & 0x7C00u) << 9) |
+                  ((dst_raw & 0x8000u) << 16);
+        else dst = raw_to_rgba8(dst_raw, p.fb.psm, p.fb.bpp);
+    }
+    if (date && ((dst >> 31) != (u32)((test >> 15) & 1ull))) return;
+
+    if (p.use_z) {  // depth test
         const u32 z = std::min(f.z, p.zmax);
         const u32 ztst = (u32)((test >> 17) & 3ull);
         if (ztst == 0) return;
         if (ztst >= 2) {
-            const u32 zcur = surf_get_raw(s, zs, x, y);
+            const u32 zcur = p.zs_row.read_raw(gs, x);
             if (ztst == 2 ? z < zcur : z <= zcur) return;
         }
-        if (write_z && p.z_write) surf_set_raw(s, zs, x, y, z);
+        if (write_z && p.z_write) p.zs_row.write_raw(gs, x, z);
     }
     if (!write_fb) return;
 
-    if ((attr & 0x40u) && (!gs.pabe || (color >> 31)))  // ABE
+    if (blend_on)  // ABE
         color = (color & 0xFF000000u) | (p.blend(color, dst) & 0x00FFFFFFu);
     if (p.fba) color |= 0x80000000u;
-
-    u32 mask = p.mask;
-    if (rgb_only) mask |= 0xFF000000u;
     if (mask) color = (color & ~mask) | (dst & mask);
-    surf_set_raw(s, fb, x, y, rgba8_to_raw(color, fb));
+
+    if (p.fb_row.kind == 0) {
+        p.fb_row.write_raw(gs, x, color);
+    } else if (p.fb_row.kind == 1) {
+        p.fb_row.write_raw(gs, x, color & 0xFFFFFFu);
+    } else if (p.fb_row.kind == 2) {
+        const u32 raw16 = ((color >> 3) & 0x1Fu) | ((color >> 6) & 0x3E0u) | ((color >> 9) & 0x7C00u) |
+                          ((color >> 16) & 0x8000u);
+        p.fb_row.write_raw(gs, x, raw16);
+    } else {
+        p.fb_row.write_raw(gs, x, rgba8_to_raw(color, p.fb));
+    }
     gs.frame_dirty = true;
 }
 
@@ -670,6 +900,55 @@ void fill_flat(System& s, const Pipeline& p, u32 color, u32 z, int x0, int y0, i
     const bool blend = (p.attr & 0x40u) && (!s.gs.pabe || (color >> 31));
     const u32 mask = p.mask | (rgb_only ? 0xFF000000u : 0u);
     const bool need_dst = date || (write_fb && (blend || mask));
+
+    // 16-bit targets without depth/scissor complexity (usually clears, fades and untextured
+    // rectangles): source colour is constant, so 5-bit blending reduces to 32-entry tables.
+    if (!date && mask == 0 && ztst == 1 && !write_z && x0 >= 0 && y0 >= 0 &&
+        p.fb.fmt->store == 16 && p.fb.fmt->bits == 16 && p.fb.fmt->shift == 0) {
+        if (!write_fb) {
+            s.gs.frame_dirty = true;
+            return;
+        }
+        u8* const vram = s.gs.vram;
+        const Format& ff = *p.fb.fmt;
+        const u32 log_w = ff.log_w, page_mask = ff.page_w - 1, log_h = ff.log_h, page_h_mask = ff.page_h - 1;
+        const u32 page_stride = 8192u * p.fb.pages;
+        const u32 alpha_bit = (((color >> 31) | (p.fba ? 1u : 0u)) & 1u) << 15;
+        const u32 solid = ((color >> 3) & 0x1Fu) | ((color >> 6) & 0x3E0u) | ((color >> 9) & 0x7C00u) | alpha_bit;
+        u32 lut[2][3][32];
+        if (blend) {
+            for (u32 ab = 0; ab < 2; ab++) {
+                const u32 dalpha = ab ? 0x80000000u : 0u;
+                for (u32 k = 0; k < 3; k++) {
+                    for (u32 v = 0; v < 32; v++) {
+                        const u32 dst = ((v << 3) << (k * 8)) | dalpha;
+                        const u32 c = p.blend(color, dst);
+                        lut[ab][k][v] = ((c >> (k * 8 + 3)) & 0x1Fu) << (k * 5);
+                    }
+                }
+            }
+        }
+        for (int yi = y0; yi <= y1; yi++) {
+            const u32 sy = (u32)yi;
+            const u16* off = ff.offset.data() + ((size_t)(sy & page_h_mask) << log_w);
+            const u32 row_base = p.fb.base + (sy >> log_h) * page_stride;
+            for (int xi = x0; xi <= x1; xi++) {
+                const u32 x = (u32)xi;
+                const u32 a = (row_base + ((x >> log_w) << 13) + ((u32)off[x & page_mask] << 1)) & kVramMask;
+                if (!blend) {
+                    wr16(vram + a, (u16)solid);
+                } else {
+                    const u32 old = rd16(vram + a);
+                    const u32 ab = old >> 15;
+                    const u32 nr = lut[ab][0][old & 31u] | lut[ab][1][(old >> 5) & 31u] |
+                                   lut[ab][2][(old >> 10) & 31u] | alpha_bit;
+                    wr16(vram + a, (u16)nr);
+                }
+            }
+        }
+        s.gs.frame_dirty = true;
+        return;
+    }
 
     // 32-bit targets, the usual case: work on whole rows with everything held in locals. The
     // source is constant, so blending is a function of the destination byte alone unless the
@@ -738,6 +1017,304 @@ void fill_flat(System& s, const Pipeline& p, u32 color, u32 z, int x0, int y0, i
     s.gs.frame_dirty = true;
 }
 
+// Fast path for flat textured sprites in screen-space UV mode without depth, fog, alpha test,
+// destination alpha test or write mask: the colour is constant and the per-pixel work reduces
+// to a row-hoisted texture lookup, optional blend and framebuffer store.
+inline s32 clamp255(s32 v) {
+    v &= ~(v >> 31);
+    const s32 t = v - 255;
+    return v - (t & ~(t >> 31));
+}
+
+template <int kMode>
+inline u32 blend_fast(u32 src, u32 dst) {
+    const s32 sr = (s32)(src & 0xFFu), sg = (s32)((src >> 8) & 0xFFu), sb = (s32)((src >> 16) & 0xFFu);
+    const s32 dr = (s32)(dst & 0xFFu), dg = (s32)((dst >> 8) & 0xFFu), db = (s32)((dst >> 16) & 0xFFu);
+    const s32 f = (kMode == 2 || kMode == 4) ? (s32)(dst >> 24) : (s32)(src >> 24);
+    s32 r, g, b;
+    if (kMode == 1 || kMode == 2) {
+        r = (((sr - dr) * f) >> 7) + dr;
+        g = (((sg - dg) * f) >> 7) + dg;
+        b = (((sb - db) * f) >> 7) + db;
+    } else {
+        r = ((sr * f) >> 7) + dr;
+        g = ((sg * f) >> 7) + dg;
+        b = ((sb * f) >> 7) + db;
+    }
+    r = clamp255(r);
+    g = clamp255(g);
+    b = clamp255(b);
+    return (src & 0xFF000000u) | (u32)r | ((u32)g << 8) | ((u32)b << 16);
+}
+
+template <int kFb, int kTex, int kBlend>
+void sprite_fast(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex& b,
+                 int minx, int miny, int maxx, int maxy) {
+    Gs& gs = s.gs;
+    const Sampler& tx = p.tex;
+    const Format& tf = *tx.su.fmt;
+    const u32 tbase = tx.su.base, tpages = tx.su.pages;
+    const u16* tf_off = tf.offset.data();
+    const s32 r0 = (s32)b.r, g0 = (s32)b.g, bl0 = (s32)b.b, a0 = (s32)b.a;
+    const u32 tfx = p.tfx;
+    const bool tcc = p.tcc;
+    const bool fba = p.fba;
+    const u32 au_mode = tx.au.mode, av_mode = tx.av.mode;
+    const int au_size = tx.au.size, av_size = tx.av.size;
+    const u32 au_mask = (u32)(au_size - 1), av_mask = (u32)(av_size - 1);
+    const double inv_dx = 1.0 / (double)(b.x - a.x);
+    const double inv_dy = 1.0 / (double)(b.y - a.y);
+    const float du_dx = (float)(((double)b.u - (double)a.u) * 16.0 * inv_dx);
+    const float tx0 = (float)(((double)minx * 16 - (double)a.x) * inv_dx);
+    const float u_start = (float)a.u + ((float)b.u - (float)a.u) * tx0;
+    u8* const vram = gs.vram;
+    for (int y = miny; y <= maxy; y++) {
+        const float ty = (float)(((double)y * 16 - (double)a.y) * inv_dy);
+        const float vval = (float)a.v + ((float)b.v - (float)a.v) * ty;
+        const int vraw = (int)floorf(vval * (1.0f / 16.0f) + 1.0f / 256.0f);
+        u32 vv;
+        if (av_mode == 0) vv = (u32)vraw & av_mask;
+        else {
+            const int cr = vraw < 0 ? 0 : (vraw >= av_size ? av_size - 1 : vraw);
+            vv = (u32)cr;
+        }
+        vv &= 2047u;
+        const u16* toff = tf_off + ((size_t)(vv & (tf.page_h - 1)) << tf.log_w);
+        const u32 trow_base = tbase + (vv >> tf.log_h) * tpages * 8192u;
+        p.fb_row.set_row((u32)y);
+        const u16* foff = p.fb_row.off;
+        const u32 frow_base = p.fb_row.row_base;
+        float val_u = u_start;
+        for (int x = minx; x <= maxx; x++, val_u += du_dx) {
+            const int uraw = (int)floorf(val_u * (1.0f / 16.0f) + 1.0f / 256.0f);
+            u32 uu;
+            if (au_mode == 0) uu = (u32)uraw & au_mask;
+            else {
+                const int cr = uraw < 0 ? 0 : (uraw >= au_size ? au_size - 1 : uraw);
+                uu = (u32)cr;
+            }
+            uu &= 2047u;
+            u32 texel;
+            if (kTex == 0) {
+                const u32 ta = (trow_base + ((uu >> 6) << 13) + ((u32)toff[uu & 63] << 2)) & kVramMask;
+                texel = rd32(vram + ta);
+            } else if (kTex == 2) {
+                const u32 ta = (trow_base + ((uu >> 6) << 13) + ((u32)toff[uu & 63] << 1)) & kVramMask;
+                const u32 raw16 = rd16(vram + ta);
+                const u32 rgb = ((raw16 & 0x1Fu) << 3) | ((raw16 & 0x3E0u) << 6) | ((raw16 & 0x7C00u) << 9);
+                if (raw16 & 0x8000u) texel = rgb | tx.texa_hi;
+                else if (tx.aem && rgb == 0) texel = 0;
+                else texel = rgb | tx.texa_lo;
+            } else {
+                const u32 ta = (trow_base + ((uu >> 6) << 13) + ((u32)toff[uu & 63] << 2)) & kVramMask;
+                const u32 raw = rd32(vram + ta) & 0xFFFFFFu;
+                if (tx.aem && raw == 0) texel = 0;
+                else texel = raw | tx.texa_lo;
+            }
+            s32 cr = r0, cg = g0, cb = bl0, ca = a0;
+            const s32 tr = (s32)(texel & 0xFFu), tg = (s32)((texel >> 8) & 0xFFu);
+            const s32 tb = (s32)((texel >> 16) & 0xFFu), ta = (s32)(texel >> 24);
+            if (tfx == 1) {
+                cr = tr; cg = tg; cb = tb;
+                if (tcc) ca = ta;
+            } else {
+                const s32 add = tfx >= 2 ? ca : 0;
+                const s32 r = ((cr * tr) >> 7) + add;
+                const s32 g = ((cg * tg) >> 7) + add;
+                const s32 bl = ((cb * tb) >> 7) + add;
+                cr = r > 255 ? 255 : r;
+                cg = g > 255 ? 255 : g;
+                cb = bl > 255 ? 255 : bl;
+                if (tcc) {
+                    if (tfx == 0) { const s32 al = (ca * ta) >> 7; ca = al > 255 ? 255 : al; }
+                    else if (tfx == 2) { const s32 al = ca + ta; ca = al > 255 ? 255 : al; }
+                    else ca = ta;
+                }
+            }
+            u32 color = (u32)cr | ((u32)cg << 8) | ((u32)cb << 16) | ((u32)ca << 24);
+            if constexpr (kFb == 0) {
+                const u32 fa = (frow_base + ((u32)(x >> 6) << 13) + ((u32)foff[(u32)x & 63] << 2)) & kVramMask;
+                if constexpr (kBlend != 0) {
+                    if (!gs.pabe || (color >> 31)) {
+                        const u32 dst = rd32(vram + fa);
+                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                    }
+                }
+                if (fba) color |= 0x80000000u;
+                wr32(vram + fa, color);
+            } else if constexpr (kFb == 1) {
+                const u32 fa = (frow_base + ((u32)(x >> 6) << 13) + ((u32)foff[(u32)x & 63] << 2)) & kVramMask;
+                const u32 raw = rd32(vram + fa);
+                if constexpr (kBlend != 0) {
+                    if (!gs.pabe || (color >> 31)) {
+                        const u32 dst = raw | 0x80000000u;
+                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                    }
+                }
+                if (fba) color |= 0x80000000u;
+                wr32(vram + fa, (raw & 0xFF000000u) | (color & 0xFFFFFFu));
+            } else {
+                const u32 fa = (frow_base + ((u32)(x >> 6) << 13) + ((u32)foff[(u32)x & 63] << 1)) & kVramMask;
+                if constexpr (kBlend != 0) {
+                    if (!gs.pabe || (color >> 31)) {
+                        const u32 raw16 = rd16(vram + fa);
+                        const u32 dst = ((raw16 & 0x1Fu) << 3) | ((raw16 & 0x3E0u) << 6) |
+                                        ((raw16 & 0x7C00u) << 9) | ((raw16 & 0x8000u) << 16);
+                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                    }
+                }
+                if (fba) color |= 0x80000000u;
+                const u32 raw16 = ((color >> 3) & 0x1Fu) | ((color >> 6) & 0x3E0u) |
+                                  ((color >> 9) & 0x7C00u) | ((color >> 16) & 0x8000u);
+                wr16(vram + fa, (u16)raw16);
+            }
+        }
+    }
+    gs.frame_dirty = true;
+}
+
+template <int kFb, int kTex>
+void sprite_fast_blend(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex& b,
+                       int minx, int miny, int maxx, int maxy, int blend_kind) {
+    switch (blend_kind) {
+        case 0: sprite_fast<kFb, kTex, 0>(s, p, a, b, minx, miny, maxx, maxy); break;
+        case 1: sprite_fast<kFb, kTex, 1>(s, p, a, b, minx, miny, maxx, maxy); break;
+        case 2: sprite_fast<kFb, kTex, 2>(s, p, a, b, minx, miny, maxx, maxy); break;
+        case 3: sprite_fast<kFb, kTex, 3>(s, p, a, b, minx, miny, maxx, maxy); break;
+        default: sprite_fast<kFb, kTex, 4>(s, p, a, b, minx, miny, maxx, maxy); break;
+    }
+}
+
+// Specialised DECAL sprite kernel (TFX=1, TCC=0): pixel alpha is the constant vertex alpha,
+// so no modulate/alpha branches remain in the inner loop.
+template <int kFb, int kTex, int kBlend>
+void sprite_decal(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex& b,
+                  int minx, int miny, int maxx, int maxy) {
+    Gs& gs = s.gs;
+    const Sampler& tx = p.tex;
+    const Format& tf = *tx.su.fmt;
+    const u16* tf_off = tf.offset.data();
+    const u32 tbase = tx.su.base, tpages = tx.su.pages;
+    const u32 a0 = (u32)b.a;
+    const u32 alpha_word = a0 << 24;
+    const u32 fba_mask = p.fba ? 0x80000000u : 0u;
+    const bool do_blend = (kBlend != 0) && (!gs.pabe || a0 >= 0x80u);
+    const bool clamp_u = tx.au.mode != 0, clamp_v = tx.av.mode != 0;
+    const int usize = tx.au.size, vsize = tx.av.size;
+    const u32 umask = (u32)(usize - 1), vmask = (u32)(vsize - 1);
+    const double inv_dx = 1.0 / (double)(b.x - a.x);
+    const double inv_dy = 1.0 / (double)(b.y - a.y);
+    const float du_dx = (float)(((double)b.u - (double)a.u) * 16.0 * inv_dx);
+    const float tx0 = (float)(((double)minx * 16 - (double)a.x) * inv_dx);
+    const float u_start = (float)a.u + ((float)b.u - (float)a.u) * tx0;
+    u8* const vram = gs.vram;
+    for (int y = miny; y <= maxy; y++) {
+        const float ty = (float)(((double)y * 16 - (double)a.y) * inv_dy);
+        const float vval = (float)a.v + ((float)b.v - (float)a.v) * ty;
+        const int vraw = (int)floorf(vval * (1.0f / 16.0f) + 1.0f / 256.0f);
+        u32 vv;
+        if (!clamp_v) vv = (u32)vraw & vmask;
+        else vv = (u32)(vraw < 0 ? 0 : (vraw >= vsize ? vsize - 1 : vraw));
+        vv &= 2047u;
+        const u16* toff = tf_off + ((size_t)(vv & (tf.page_h - 1)) << tf.log_w);
+        const u32 trow_base = tbase + (vv >> tf.log_h) * tpages * 8192u;
+        p.fb_row.set_row((u32)y);
+        const u16* foff = p.fb_row.off;
+        const u32 frow_base = p.fb_row.row_base;
+        float val_u = u_start;
+        for (int x = minx; x <= maxx; x++, val_u += du_dx) {
+            const int uraw = (int)floorf(val_u * (1.0f / 16.0f) + 1.0f / 256.0f);
+            u32 uu;
+            if (!clamp_u) uu = (u32)uraw & umask;
+            else uu = (u32)(uraw < 0 ? 0 : (uraw >= usize ? usize - 1 : uraw));
+            uu &= 2047u;
+            u32 texel;
+            if (kTex == 0) {
+                const u32 ta = (trow_base + ((uu >> 6) << 13) + ((u32)toff[uu & 63] << 2)) & kVramMask;
+                texel = rd32(vram + ta);
+            } else if (kTex == 2) {
+                const u32 ta = (trow_base + ((uu >> 6) << 13) + ((u32)toff[uu & 63] << 1)) & kVramMask;
+                const u32 raw16 = rd16(vram + ta);
+                const u32 rgb = ((raw16 & 0x1Fu) << 3) | ((raw16 & 0x3E0u) << 6) | ((raw16 & 0x7C00u) << 9);
+                if (raw16 & 0x8000u) texel = rgb | tx.texa_hi;
+                else if (tx.aem && rgb == 0) texel = 0;
+                else texel = rgb | tx.texa_lo;
+            } else {
+                const u32 ta = (trow_base + ((uu >> 6) << 13) + ((u32)toff[uu & 63] << 2)) & kVramMask;
+                const u32 raw = rd32(vram + ta) & 0xFFFFFFu;
+                if (tx.aem && raw == 0) texel = 0;
+                else texel = raw | tx.texa_lo;
+            }
+            u32 color = (texel & 0x00FFFFFFu) | alpha_word;
+            if constexpr (kFb == 0) {
+                const u32 fa = (frow_base + ((u32)(x >> 6) << 13) + ((u32)foff[(u32)x & 63] << 2)) & kVramMask;
+                if constexpr (kBlend != 0) {
+                    if (do_blend) {
+                        const u32 dst = rd32(vram + fa);
+                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                    }
+                }
+                color |= fba_mask;
+                wr32(vram + fa, color);
+            } else if constexpr (kFb == 1) {
+                const u32 fa = (frow_base + ((u32)(x >> 6) << 13) + ((u32)foff[(u32)x & 63] << 2)) & kVramMask;
+                const u32 raw = rd32(vram + fa);
+                if constexpr (kBlend != 0) {
+                    if (do_blend) {
+                        const u32 dst = raw | 0x80000000u;
+                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                    }
+                }
+                color |= fba_mask;
+                wr32(vram + fa, (raw & 0xFF000000u) | (color & 0xFFFFFFu));
+            } else {
+                const u32 fa = (frow_base + ((u32)(x >> 6) << 13) + ((u32)foff[(u32)x & 63] << 1)) & kVramMask;
+                if constexpr (kBlend != 0) {
+                    if (do_blend) {
+                        const u32 raw16 = rd16(vram + fa);
+                        const u32 dst = ((raw16 & 0x1Fu) << 3) | ((raw16 & 0x3E0u) << 6) |
+                                        ((raw16 & 0x7C00u) << 9) | ((raw16 & 0x8000u) << 16);
+                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                    }
+                }
+                color |= fba_mask;
+                const u32 raw16 = ((color >> 3) & 0x1Fu) | ((color >> 6) & 0x3E0u) |
+                                  ((color >> 9) & 0x7C00u) | ((color >> 16) & 0x8000u);
+                wr16(vram + fa, (u16)raw16);
+            }
+        }
+    }
+    gs.frame_dirty = true;
+}
+
+template <int kFb, int kTex>
+void sprite_decal_blend(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex& b,
+                        int minx, int miny, int maxx, int maxy, int blend_kind) {
+    switch (blend_kind) {
+        case 0: sprite_decal<kFb, kTex, 0>(s, p, a, b, minx, miny, maxx, maxy); break;
+        case 1: sprite_decal<kFb, kTex, 1>(s, p, a, b, minx, miny, maxx, maxy); break;
+        case 2: sprite_decal<kFb, kTex, 2>(s, p, a, b, minx, miny, maxx, maxy); break;
+        case 3: sprite_decal<kFb, kTex, 3>(s, p, a, b, minx, miny, maxx, maxy); break;
+        default: sprite_decal<kFb, kTex, 4>(s, p, a, b, minx, miny, maxx, maxy); break;
+    }
+}
+
+template <int kFb>
+void sprite_decal_fb(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex& b,
+                     int minx, int miny, int maxx, int maxy, int tex_kind, int blend_kind) {
+    if (tex_kind == 0) sprite_decal_blend<kFb, 0>(s, p, a, b, minx, miny, maxx, maxy, blend_kind);
+    else if (tex_kind == 2) sprite_decal_blend<kFb, 2>(s, p, a, b, minx, miny, maxx, maxy, blend_kind);
+    else sprite_decal_blend<kFb, 1>(s, p, a, b, minx, miny, maxx, maxy, blend_kind);
+}
+
+template <int kFb>
+void sprite_fast_fb(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex& b,
+                    int minx, int miny, int maxx, int maxy, int tex_kind, int blend_kind) {
+    if (tex_kind == 0) sprite_fast_blend<kFb, 0>(s, p, a, b, minx, miny, maxx, maxy, blend_kind);
+    else if (tex_kind == 2) sprite_fast_blend<kFb, 2>(s, p, a, b, minx, miny, maxx, maxy, blend_kind);
+    else sprite_fast_blend<kFb, 1>(s, p, a, b, minx, miny, maxx, maxy, blend_kind);
+}
+
 struct Scissor { int x0, y0, x1, y1; };
 Scissor scissor_of(const System& s) {
     const u64 sc = s.gs.scissor[(s.gs_prim_attr() >> 9) & 1u];
@@ -776,33 +1353,65 @@ void raster_triangle(System& s, const Gs::Vertex& a, const Gs::Vertex& b0, const
         return e.dx * ((s64)py * 16 - e.o->y) - e.dy * ((s64)px * 16 - e.o->x);
     };
     const double inv = 1.0 / (double)area;
-    const Pipeline pipe(s);
+    Pipeline pipe(s);
     Fragment f;
+    // Attribute gradients along X in double, then kept in float registers per pixel.
+    const double dw0d = -(double)(e0.dy * 16) * inv;
+    const double dw1d = -(double)(e1.dy * 16) * inv;
+    const double dw2d = -(double)(e2.dy * 16) * inv;
+    const s64 sx0 = e0.dy * 16, sx1 = e1.dy * 16, sx2 = e2.dy * 16;
+    const double dz_dx = dw0d * a.z + dw1d * b.z + dw2d * c.z;
+    const float du_dx = (float)(dw0d * a.u + dw1d * b.u + dw2d * c.u);
+    const float dv_dx = (float)(dw0d * a.v + dw1d * b.v + dw2d * c.v);
+    const float ds_dx = (float)(dw0d * (double)a.s + dw1d * (double)b.s + dw2d * (double)c.s);
+    const float dt_dx = (float)(dw0d * (double)a.t + dw1d * (double)b.t + dw2d * (double)c.t);
+    const float dq_dx = (float)(dw0d * (double)a.q + dw1d * (double)b.q + dw2d * (double)c.q);
+    const float df_dx = (float)(dw0d * a.fog + dw1d * b.fog + dw2d * c.fog);
+    const float dr_dx = gouraud ? (float)(dw0d * a.r + dw1d * b.r + dw2d * c.r) : 0.0f;
+    const float dg_dx = gouraud ? (float)(dw0d * a.g + dw1d * b.g + dw2d * c.g) : 0.0f;
+    const float db_dx = gouraud ? (float)(dw0d * a.b + dw1d * b.b + dw2d * c.b) : 0.0f;
+    const float da_dx = gouraud ? (float)(dw0d * a.a + dw1d * b.a + dw2d * c.a) : 0.0f;
+    if (!gouraud) {
+        f.r = (float)flat.r; f.g = (float)flat.g; f.b = (float)flat.b; f.a = (float)flat.a;
+    }
     for (int y = miny; y <= maxy; y++) {
         s64 v0 = eval(e0, minx, y), v1 = eval(e1, minx, y), v2 = eval(e2, minx, y);
-        for (int x = minx; x <= maxx; x++, v0 -= e0.dy * 16, v1 -= e1.dy * 16, v2 -= e2.dy * 16) {
-            if (v0 + e0.bias < 0 || v1 + e1.bias < 0 || v2 + e2.bias < 0) continue;
-            const double d0 = (double)v0 * inv, d1 = (double)v1 * inv, d2 = (double)v2 * inv;
-            const float w0 = (float)d0, w1 = (float)d1, w2 = (float)d2;
-            f.x = x;
-            f.y = y;
-            f.z = (u32)std::min(4294967295.0, d0 * a.z + d1 * b.z + d2 * c.z + 0.5);
-            if (gouraud) {
-                f.r = w0 * a.r + w1 * b.r + w2 * c.r;
-                f.g = w0 * a.g + w1 * b.g + w2 * c.g;
-                f.b = w0 * a.b + w1 * b.b + w2 * c.b;
-                f.a = w0 * a.a + w1 * b.a + w2 * c.a;
-            } else {
-                f.r = (float)flat.r; f.g = (float)flat.g; f.b = (float)flat.b; f.a = (float)flat.a;
+        const double d0 = (double)v0 * inv, d1 = (double)v1 * inv, d2 = (double)v2 * inv;
+        const float w0 = (float)d0, w1 = (float)d1, w2 = (float)d2;
+        double zval = d0 * a.z + d1 * b.z + d2 * c.z;
+        float val_u = w0 * a.u + w1 * b.u + w2 * c.u;
+        float val_v = w0 * a.v + w1 * b.v + w2 * c.v;
+        float val_s = w0 * a.s + w1 * b.s + w2 * c.s;
+        float val_t = w0 * a.t + w1 * b.t + w2 * c.t;
+        float val_q = w0 * a.q + w1 * b.q + w2 * c.q;
+        float val_f = w0 * a.fog + w1 * b.fog + w2 * c.fog;
+        float val_r = 0, val_g = 0, val_b = 0, val_a = 0;
+        if (gouraud) {
+            val_r = w0 * a.r + w1 * b.r + w2 * c.r;
+            val_g = w0 * a.g + w1 * b.g + w2 * c.g;
+            val_b = w0 * a.b + w1 * b.b + w2 * c.b;
+            val_a = w0 * a.a + w1 * b.a + w2 * c.a;
+        }
+        pipe.set_row((u32)y);
+        f.y = y;
+        for (int x = minx; x <= maxx; x++, v0 -= sx0, v1 -= sx1, v2 -= sx2) {
+            if (v0 + e0.bias >= 0 && v1 + e1.bias >= 0 && v2 + e2.bias >= 0) {
+                f.x = x;
+                f.z = (u32)std::min(4294967295.0, zval + 0.5);
+                if (gouraud) {
+                    f.r = val_r; f.g = val_g; f.b = val_b; f.a = val_a;
+                }
+                // Texture coordinates, fog and Z are interpolated regardless of IIP.
+                f.u = val_u; f.v = val_v;
+                f.s = val_s; f.t = val_t; f.q = val_q;
+                f.fog = val_f;
+                shade_pixel(s, pipe, f);
             }
-            // Texture coordinates, fog and Z are interpolated regardless of IIP.
-            f.u = w0 * a.u + w1 * b.u + w2 * c.u;
-            f.v = w0 * a.v + w1 * b.v + w2 * c.v;
-            f.s = w0 * a.s + w1 * b.s + w2 * c.s;
-            f.t = w0 * a.t + w1 * b.t + w2 * c.t;
-            f.q = w0 * a.q + w1 * b.q + w2 * c.q;
-            f.fog = w0 * a.fog + w1 * b.fog + w2 * c.fog;
-            shade_pixel(s, pipe, f);
+            zval += dz_dx;
+            val_u += du_dx; val_v += dv_dx;
+            val_s += ds_dx; val_t += dt_dx; val_q += dq_dx;
+            val_f += df_dx;
+            if (gouraud) { val_r += dr_dx; val_g += dg_dx; val_b += db_dx; val_a += da_dx; }
         }
     }
 }
@@ -813,28 +1422,13 @@ void raster_triangle(System& s, const Gs::Vertex& a, const Gs::Vertex& b0, const
 // Primitive rasterization
 // ---------------------------------------------------------------------------------------------
 
-static int g_dbg_draws = 0;
-static void dbg_draw(const char* kind, const System& s, const Gs::Vertex& a, const Gs::Vertex& b, const Gs::Vertex& c) {
-    if (g_dbg_draws >= 24) return;
-    g_dbg_draws++;
-    const Gs& g = s.gs;
-    std::fprintf(stderr, "[dbgdraw] %s prim=%03llx attr=%03x frame0=%016llx scissor0=%016llx test0=%016llx n=%d a=(%d,%d,z=%x,c=%08x) b=(%d,%d) c=(%d,%d) vtx=%d tex0=%016llx tex1=%016llx\n",
-                 kind, (unsigned long long)g.prim, (unsigned)s.gs_prim_attr(),
-                 (unsigned long long)g.frame[0], (unsigned long long)g.scissor[0],
-                 (unsigned long long)g.test[0], g_dbg_draws,
-                 a.x, a.y, a.z, a.color, b.x, b.y, c.x, c.y, g.vtx_count,
-                 (unsigned long long)g.tex0[0], (unsigned long long)g.tex1[0]);
-}
-
 void System::gs_draw_triangle(const Gs::Vertex& a, const Gs::Vertex& b, const Gs::Vertex& c) {
     gs_prims++;
-    dbg_draw("tri", *this, a, b, c);
     raster_triangle(*this, a, b, c);
 }
 
 void System::gs_draw_sprite(const Gs::Vertex& a, const Gs::Vertex& b) {
     gs_prims++;
-    dbg_draw("spr", *this, a, b, a);
     if (a.x == b.x || a.y == b.y) return;
     const Scissor sc = scissor_of(*this);
     const int minx = std::max(sc.x0, ceil4(std::min(a.x, b.x)));
@@ -843,40 +1437,78 @@ void System::gs_draw_sprite(const Gs::Vertex& a, const Gs::Vertex& b) {
     const int maxy = std::min(sc.y1, ceil4(std::max(a.y, b.y)) - 1);
 
     // Colour, Z, fog and Q are flat and come from the second vertex.
-    const Pipeline pipe(*this);
+    Pipeline pipe(*this);
     if (!(pipe.attr & 0x30u)) {
         const u32 color = (b.r & 255u) | ((b.g & 255u) << 8) | ((b.b & 255u) << 16) | ((b.a & 255u) << 24);
         fill_flat(*this, pipe, color, b.z, minx, miny, maxx, maxy);
         return;
     }
+    if (minx > maxx || miny > maxy) return;
+#ifndef MANTA_NO_SPRITE_FAST
+    if ((pipe.attr & 0x10u) && (pipe.attr & 0x100u) && !(pipe.attr & 0x20u) && !pipe.use_z &&
+        !(pipe.test & 1ull) && !(pipe.test & (1ull << 14)) && pipe.mask == 0 &&
+        pipe.tex.au.mode <= 1 && pipe.tex.av.mode <= 1 && pipe.tex.kind <= 2 && pipe.fb_row.kind <= 2) {
+        int blend_kind = 0;
+        bool fast_ok = true;
+        const bool decal = (pipe.tfx == 1) && !pipe.tcc;
+        if (pipe.attr & 0x40u) {
+            const int m = pipe.blend.mode;
+            if (!pipe.blend.clamp || m < 1 || m > 4) fast_ok = false;
+            else if (m == 1 && !pipe.tcc && b.a == 0x80) blend_kind = 0;  // identity blend
+            else if (decal && gs.pabe && b.a < 0x80) blend_kind = 0;         // blend never applies
+            else blend_kind = m;
+        }
+        if (fast_ok) {
+            const int tk = (int)pipe.tex.kind;
+            if (decal) {
+                switch (pipe.fb_row.kind) {
+                    case 0: sprite_decal_fb<0>(*this, pipe, a, b, minx, miny, maxx, maxy, tk, blend_kind); return;
+                    case 1: sprite_decal_fb<1>(*this, pipe, a, b, minx, miny, maxx, maxy, tk, blend_kind); return;
+                    default: sprite_decal_fb<2>(*this, pipe, a, b, minx, miny, maxx, maxy, tk, blend_kind); return;
+                }
+            }
+            switch (pipe.fb_row.kind) {
+                case 0: sprite_fast_fb<0>(*this, pipe, a, b, minx, miny, maxx, maxy, tk, blend_kind); return;
+                case 1: sprite_fast_fb<1>(*this, pipe, a, b, minx, miny, maxx, maxy, tk, blend_kind); return;
+                default: sprite_fast_fb<2>(*this, pipe, a, b, minx, miny, maxx, maxy, tk, blend_kind); return;
+            }
+        }
+    }
+#endif
     Fragment f;
     f.z = b.z;
     f.r = (float)b.r; f.g = (float)b.g; f.b = (float)b.b; f.a = (float)b.a;
     f.q = b.q;
     f.fog = (float)b.fog;
     const double inv_dx = 1.0 / (b.x - a.x), inv_dy = 1.0 / (b.y - a.y);
+    const float du_dx = (float)(((double)b.u - (double)a.u) * 16.0 * inv_dx);
+    const float ds_dx = (float)(((double)b.s - (double)a.s) * 16.0 * inv_dx);
     for (int y = miny; y <= maxy; y++) {
         const float ty = (float)((y * 16 - a.y) * inv_dy);
+        pipe.set_row((u32)y);
         f.y = y;
         f.v = (float)a.v + ((float)b.v - (float)a.v) * ty;
         f.t = a.t + (b.t - a.t) * ty;
+        const float tx0 = (float)((minx * 16 - a.x) * inv_dx);
+        float val_u = (float)a.u + ((float)b.u - (float)a.u) * tx0;
+        float val_s = a.s + (b.s - a.s) * tx0;
         for (int x = minx; x <= maxx; x++) {
-            const float tx = (float)((x * 16 - a.x) * inv_dx);
             f.x = x;
-            f.u = (float)a.u + ((float)b.u - (float)a.u) * tx;
-            f.s = a.s + (b.s - a.s) * tx;
+            f.u = val_u;
+            f.s = val_s;
             shade_pixel(*this, pipe, f);
+            val_u += du_dx;
+            val_s += ds_dx;
         }
     }
 }
 
 void System::gs_draw_line(const Gs::Vertex& a, const Gs::Vertex& b) {
     gs_prims++;
-    dbg_draw("line", *this, a, b, a);
     const bool gouraud = (gs_prim_attr() & 0x08u) != 0;
     const int span = std::max(std::abs(b.x - a.x), std::abs(b.y - a.y));
     const int steps = std::min((span + 15) >> 4, 4096);
-    const Pipeline pipe(*this);
+    Pipeline pipe(*this);
     Fragment f;
     for (int i = 0; i < std::max(steps, 1); i++) {  // the end point is not drawn
         const float t = steps ? (float)i / (float)steps : 0.0f;
@@ -896,14 +1528,14 @@ void System::gs_draw_line(const Gs::Vertex& a, const Gs::Vertex& b) {
         f.q = mix(a.q, b.q);
         f.fog = mix((float)a.fog, (float)b.fog);
         f.z = (u32)((double)a.z + ((double)b.z - (double)a.z) * t);
+        pipe.set_row((u32)f.y);
         shade_pixel(*this, pipe, f);
     }
 }
 
 void System::gs_draw_point(const Gs::Vertex& a) {
     gs_prims++;
-    dbg_draw("pt", *this, a, a, a);
-    const Pipeline pipe(*this);
+    Pipeline pipe(*this);
     Fragment f;
     f.x = (a.x + 8) >> 4;
     f.y = (a.y + 8) >> 4;
@@ -913,6 +1545,7 @@ void System::gs_draw_point(const Gs::Vertex& a) {
     f.u = (float)a.u; f.v = (float)a.v;
     f.s = a.s; f.t = a.t; f.q = a.q;
     f.fog = (float)a.fog;
+    pipe.set_row((u32)f.y);
     shade_pixel(*this, pipe, f);
 }
 
@@ -1078,12 +1711,12 @@ void System::gs_write_reg(u32 idx, u64 data) {
             u32 attr = gs_prim_attr();
             int ctx = (int)((attr >> 9) & 1u);
             Gs::Vertex v;
-            s32 vx = (s32)(data & 0xFFFFu);
-            s32 vy = (s32)((data >> 16) & 0xFFFFu);
-            s32 ox = (s32)(g.xyoffset[ctx] & 0xFFFFu);
-            s32 oy = (s32)((g.xyoffset[ctx] >> 32) & 0xFFFFu);
-            v.x = vx - ox;
-            v.y = vy - oy;
+            // X/Y raw fields are zero-extended u16 12.4 values; XYOFFSET is
+            // subtracted as a plain integer (PCSX2 GSVertexKick behaviour).
+            s32 vx = (s32)(data & 0xFFFFu) - (s32)(g.xyoffset[ctx] & 0xFFFFu);
+            s32 vy = (s32)((data >> 16) & 0xFFFFu) - (s32)((g.xyoffset[ctx] >> 32) & 0xFFFFu);
+            v.x = vx;
+            v.y = vy;
             if (z32) {
                 v.z = (u32)(data >> 32);
                 v.z32 = true;
@@ -1112,10 +1745,7 @@ void System::gs_write_reg(u32 idx, u64 data) {
             else g.xyz3 = data;
             break;
         }
-        case 0x06: g.tex0[0] = data; clut_load(*this, data); {
-            static int dbg_t0 = 0;
-            if (dbg_t0 < 6) { dbg_t0++; std::fprintf(stderr, "[dbgreg] TEX0_0=%016llx\n", (unsigned long long)data); }
-        } break;
+        case 0x06: g.tex0[0] = data; clut_load(*this, data); break;
         case 0x07: g.tex0[1] = data; clut_load(*this, data); break;
         case 0x08: g.clamp[0] = data; break;
         case 0x09: g.clamp[1] = data; break;
@@ -1159,10 +1789,7 @@ void System::gs_write_reg(u32 idx, u64 data) {
         case 0x49: g.pabe = data & 1ull; break;
         case 0x4A: g.fba[0] = data & 1ull; break;
         case 0x4B: g.fba[1] = data & 1ull; break;
-        case 0x4C: g.frame[0] = data; {
-            static int dbg_f0 = 0;
-            if (dbg_f0 < 12) { dbg_f0++; std::fprintf(stderr, "[dbgreg] FRAME0=%016llx\n", (unsigned long long)data); }
-        } break;
+        case 0x4C: g.frame[0] = data; break;
         case 0x4D: g.frame[1] = data; break;
         case 0x4E: g.zbuf[0] = data; break;
         case 0x4F: g.zbuf[1] = data; break;
@@ -1171,13 +1798,6 @@ void System::gs_write_reg(u32 idx, u64 data) {
         case 0x52: g.trxreg = data; break;
         case 0x53: {  // TRXDIR
             u32 dir = (u32)(data & 3ull);
-            static u64 last_bb = ~0ull, last_reg = ~0ull; static u32 last_dir = ~0u; static int dbg_trx = 0;
-            if ((g.bitbltbuf != last_bb || g.trxreg != last_reg || dir != last_dir) && dbg_trx < 60) {
-                dbg_trx++; last_bb = g.bitbltbuf; last_reg = g.trxreg; last_dir = dir;
-                std::fprintf(stderr, "[dbgtrx] TRXDIR=%u bitbltbuf=%016llx trxpos=%016llx trxreg=%016llx\n",
-                             dir, (unsigned long long)g.bitbltbuf, (unsigned long long)g.trxpos,
-                             (unsigned long long)g.trxreg);
-            }
             g.trxdir = dir;
             if (dir == 0) {
                 trx_start_gif2vram(*this);
@@ -1249,13 +1869,46 @@ void System::gs_present() {
 
     g.out_w = (int)w;
     g.out_h = (int)h;
-    g.out.resize((size_t)w * h);
-    for (u32 y = 0; y < h; y++)
-        for (u32 x = 0; x < w; x++) {
-            const u32 raw = surf_get_raw(*this, src, (dbx + x) & 2047u, (dby + (y >> half)) & 2047u);
-            const u32 c = raw_to_rgba8(raw, src.psm, src.bpp);
-            g.out[(size_t)y * w + x] = ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+    if (g.out.size() != (size_t)w * h) g.out.resize((size_t)w * h);
+    const Format& sf = *src.fmt;
+    if (sf.store == 32 && sf.shift == 0 && (sf.bits == 32 || sf.bits == 24)) {
+        const u32 log_w = sf.log_w, page_mask = sf.page_w - 1, log_h = sf.log_h, page_h_mask = sf.page_h - 1;
+        const u32 page_stride = 8192u * src.pages;
+        for (u32 y = 0; y < h; y++) {
+            const u32 sy = (dby + (y >> half)) & 2047u;
+            const u16* off = sf.offset.data() + ((size_t)(sy & page_h_mask) << log_w);
+            const u32 row_base = src.base + (sy >> log_h) * page_stride;
+            u32* out = g.out.data() + (size_t)y * w;
+            for (u32 x = 0; x < w; x++) {
+                const u32 sx = (dbx + x) & 2047u;
+                const u32 a = (row_base + ((sx >> log_w) << 13) + ((u32)off[sx & page_mask] << 2)) & kVramMask;
+                const u32 raw = rd32(g.vram + a);
+                out[x] = ((raw & 0xFFu) << 16) | (raw & 0xFF00u) | ((raw >> 16) & 0xFFu);
+            }
         }
+    } else if (sf.store == 16 && sf.bits == 16 && sf.shift == 0) {
+        const u32 log_w = sf.log_w, page_mask = sf.page_w - 1, log_h = sf.log_h, page_h_mask = sf.page_h - 1;
+        const u32 page_stride = 8192u * src.pages;
+        for (u32 y = 0; y < h; y++) {
+            const u32 sy = (dby + (y >> half)) & 2047u;
+            const u16* off = sf.offset.data() + ((size_t)(sy & page_h_mask) << log_w);
+            const u32 row_base = src.base + (sy >> log_h) * page_stride;
+            u32* out = g.out.data() + (size_t)y * w;
+            for (u32 x = 0; x < w; x++) {
+                const u32 sx = (dbx + x) & 2047u;
+                const u32 a = (row_base + ((sx >> log_w) << 13) + ((u32)off[sx & page_mask] << 1)) & kVramMask;
+                const u32 raw = rd16(g.vram + a);
+                out[x] = ((raw & 0x1Fu) << 19) | ((raw & 0x3E0u) << 6) | ((raw & 0x7C00u) >> 7);
+            }
+        }
+    } else {
+        for (u32 y = 0; y < h; y++)
+            for (u32 x = 0; x < w; x++) {
+                const u32 raw = surf_get_raw(*this, src, (dbx + x) & 2047u, (dby + (y >> half)) & 2047u);
+                const u32 c = raw_to_rgba8(raw, src.psm, src.bpp);
+                g.out[(size_t)y * w + x] = ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+            }
+    }
     g.frame_dirty = false;
 }
 

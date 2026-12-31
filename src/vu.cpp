@@ -1154,12 +1154,27 @@ void VuMicro::exec_pair(bool lower) {
         if (ilw) {
             vi_ready[ft & 15] = now + 4;
         } else {
-            for (u32 i = 1; i < 16; i++)
-                if (vi[i] != v.vi[i]) {
-                    old_vi_reg = i;
-                    old_vi = vi[i];
-                    old_vi_cycle = now;
-                }
+            // PCSX2 _vuBackupVI: a branch in the next instruction still sees
+            // the old value of a VI register written by an IALU/LQI/SQI/MTIR
+            // op. Flag ops (FMAND/FCGET/...), BAL/JALR links and the rest
+            // write through immediately, so they must not be tracked here.
+            u32 backup_reg = 0;
+            if (lop == 0x08 || lop == 0x09) backup_reg = ft & 15;                       // IADDIU/ISUBIU
+            else if (lop == 0x40 && (lo & 0x3Fu) < 0x3C) {
+                const u32 sub = lo & 0x3Fu;
+                if (sub == 0x30 || sub == 0x31 || sub == 0x34 || sub == 0x35) backup_reg = (lo >> 6) & 15;  // IADD/ISUB/IAND/IOR
+                else if (sub == 0x32) backup_reg = ft & 15;                              // IADDI
+            } else if (t3_op && t3 == 15 && lbank == 0) backup_reg = ft & 15;            // MTIR
+            else if (t3_op && t3 == 13) {
+                if (lbank == 0 || lbank == 2) backup_reg = ((lo >> 11) & 15);            // LQI/LQD (is)
+                else backup_reg = ft & 15;                                               // SQI/SQD (it)
+            }
+            if (backup_reg && vi[backup_reg] != v.vi[backup_reg]) {
+                // Repeat writes keep the value from before the chain (PCSX2).
+                if (!(backup_reg == old_vi_reg && now - old_vi_cycle <= 1)) old_vi = vi[backup_reg];
+                old_vi_reg = backup_reg;
+                old_vi_cycle = now;
+            }
         }
         const bool writes_vf = lop == 0x00 || (t3_op && ((t3 == 12 && lbank < 2) || (t3 == 13 && !(lbank & 1u)) ||
                                (t3 == 15 && lbank == 1) || (t3 == 16 && lbank < 2) || (t3 == 25 && lbank == 0)));

@@ -10,6 +10,7 @@ struct WindowOptions {
     std::string config;     // settings file
     int scale = 0;          // > 0: window size of 640x480 * scale for this run only
     bool fullscreen = false;  // start in full screen for this run only
+    int renderer = -1;      // -1 = from settings, else frontend::Renderer for this run only
     u32 frames = 0;         // stop after this many vblanks (0 = run until closed)
 };
 

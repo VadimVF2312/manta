@@ -44,7 +44,7 @@ static void init_ctx(EeCpu& ctx, System* sys, u32 id, u32 pc, u32 gp, u32 sp, u3
     ctx.pc = pc;
     ctx.gpr[28][0] = sext32to64(gp);
     ctx.gpr[29][0] = sext32to64(sp);
-    ctx.gpr[30][0] = sext32to64(ra);
+    ctx.gpr[31][0] = sext32to64(ra);
     ctx.gpr[4][0] = sext32to64(a0);
     ctx.gpr[2][0] = 0;
 }
@@ -719,6 +719,9 @@ void System::sif_iop_pump() {
 // payload and signals the wake token (a semaphore id).
 static void put_u32(std::vector<u8>& out, u32 v);
 static u32 get_u32(const u8* p, u32 size, u32 off);
+namespace {
+std::string dare_norm_key(const std::string& in);
+}
 
 static void fio_set32(std::vector<u8>& b, size_t off, u32 v) {
     if (off + 4 > b.size()) return;
@@ -769,6 +772,8 @@ u32 System::fileio_rpc_custom(u32 rpc_number, const u8* send, u32 send_size,
         const u32 flags = get_u32(send, send_size, 0x0c);
         bool exists = false;
         u64 fsize = 0;
+        bool in_image = false;
+        u64 image_base = 0;
         if (!path.empty()) {
             if (file_size_loader && file_size_loader(path, fsize)) {
                 exists = true;
@@ -780,6 +785,21 @@ u32 System::fileio_rpc_custom(u32 rpc_number, const u8* send, u32 send_size,
                 std::vector<u8> whole;
                 exists = file_loader(path, whole);
                 if (exists) fsize = whole.size();
+            }
+            // The game opens level/menu resources with ordinary FILEIO paths (e.g.
+            // "cdrom0:\\PAL\\LE_CLEAR\\0_0\\EN_0_C.FBZ;1") that live inside the DI archive
+            // loaded through DARE. Serve such paths from the loaded image.
+            if (!exists && sif.dare.loaded) {
+                const std::string key = dare_norm_key(path);
+                for (const auto& e : sif.dare.entries) {
+                    if (e.path == key && e.zipped > 0) {
+                        exists = true;
+                        fsize = e.zipped;
+                        in_image = true;
+                        image_base = e.offset;
+                        break;
+                    }
+                }
             }
         }
         if (!exists) {
@@ -797,9 +817,12 @@ u32 System::fileio_rpc_custom(u32 rpc_number, const u8* send, u32 send_size,
             f.pos = 0;
             f.size = fsize;
             f.flags = flags;
+            f.in_image = in_image;
+            f.image_base = image_base;
             result = (s32)(3u + slot);
-            logf("[fileio] open \"%s\" flags=%08x -> fd=%d size=%llu\n",
-                 path.c_str(), flags, result, (unsigned long long)fsize);
+            logf("[fileio] open \"%s\" flags=%08x -> fd=%d size=%llu%s\n",
+                 path.c_str(), flags, result, (unsigned long long)fsize,
+                 in_image ? " (DI image)" : "");
         }
     } else if (rpc_number == 1u) {  // close: fd @+0x0c
         u32 fd = get_u32(send, send_size, 0x0c);
@@ -830,7 +853,12 @@ u32 System::fileio_rpc_custom(u32 rpc_number, const u8* send, u32 send_size,
             if (f->size && f->pos >= f->size) {
                 got = 0;
             } else {
-                ok = load_range(f->path, f->pos, want, data);
+                if (f->size && (u64)want > f->size - f->pos) want = (u32)(f->size - f->pos);
+                if (f->in_image) {
+                    ok = dare_read_range(sif.dare.image_path, f->image_base + f->pos, want, data);
+                } else {
+                    ok = load_range(f->path, f->pos, want, data);
+                }
                 if (ok) {
                     if (data.size() > (size_t)want) data.resize(want);
                     got = (u32)data.size();
@@ -1027,7 +1055,7 @@ void System::pad_update_slot(int port, int slot) {
     if (!ps.area) return;
 
     u8 buf[128] = {};
-    u16 pressed = pad.buttons;
+    u16 pressed = (u16)(pad.buttons | pad.movie_buttons);
     u16 btns = (u16)~pressed;  // controller buttons are active-low
     buf[0] = 0;                // ok / data[0] (padman writes 0)
     buf[1] = ps.mode;          // controller id: 0x41 digital, 0x73 analog, 0x79 with pressure
@@ -1087,6 +1115,21 @@ void System::pad_update_slot(int port, int slot) {
 }
 
 void System::pad_update_all() {
+    // Skip video playback: whenever the IPU executes commands, tap Start (which PSS
+    // players use to skip) for a few frames every 30 frames until it goes quiet.
+    pad.movie_buttons = 0;
+    if (pad.skip_movies) {
+        const u64 f = gs.frame_count;
+        if (ipu.commands != pad.movie_last_cmds) {
+            pad.movie_last_cmds = ipu.commands;
+            pad.movie_until = f + 30;
+        }
+        if (f <= pad.movie_until && f >= pad.movie_next_tap) {
+            pad.movie_next_tap = f + 30;
+            pad.movie_hold_until = f + 4;
+        }
+        if (f <= pad.movie_hold_until) pad.movie_buttons = 0x0008;  // Start
+    }
     for (int port = 0; port < 2; port++)
         for (int slot = 0; slot < 4; slot++)
             if (pad.slots[port][slot].area) pad_update_slot(port, slot);
@@ -1228,6 +1271,252 @@ u32 System::sif_pad_rpc(u32 sid, u32 rpc_number, const u8* send, u32 send_size,
 // ---------------------------------------------------------------------------------------------
 // Synthetic MCSERV (XMCSERV-compatible) RPC service
 // ---------------------------------------------------------------------------------------------
+namespace {
+
+constexpr u32 kMcAttrReadable = 0x0001;
+constexpr u32 kMcAttrWriteable = 0x0002;
+constexpr u32 kMcAttrExecutable = 0x0004;
+constexpr u32 kMcAttrDupProhibit = 0x0008;
+constexpr u32 kMcAttrFile = 0x0010;
+constexpr u32 kMcAttrSubdir = 0x0020;
+constexpr u32 kMcCreateDir = 0x0040;
+constexpr u32 kMcAttrHidden = 0x2000;
+constexpr u32 kMcCreateFile = 0x0200;
+constexpr u32 kMcAttrMode0400 = 0x0400;
+constexpr u32 kMcAttrExists = 0x8000;
+constexpr u32 kMcFileMode = kMcAttrReadable | kMcAttrWriteable | kMcAttrExecutable |
+                            kMcAttrFile | kMcAttrMode0400 | kMcAttrExists;          // 0x8417
+constexpr u32 kMcDirMode = kMcAttrReadable | kMcAttrWriteable | kMcAttrExecutable |
+                           kMcAttrSubdir | kMcAttrMode0400 | kMcAttrExists;         // 0x8427
+constexpr u32 kMcResNoFormat = 0xFFFFFFFEu;
+constexpr u32 kMcResNoEntry = 0xFFFFFFFCu;
+constexpr u32 kMcResDeniedPermit = 0xFFFFFFFBu;
+constexpr u32 kMcResNotEmpty = 0xFFFFFFFAu;
+constexpr u32 kMcResUpLimitHandle = 0xFFFFFFF9u;
+constexpr u32 kMcResFailDetect = 0xFFFFFFF4u;
+
+void mc_fill_time(u8* t) {
+    // Fixe date: 2026-12-31 12:00:00 (PS2 RTC layout: resv, sec, min, hour, day, month, year).
+    memset(t, 0, 8);
+    t[0] = 0; t[1] = 0; t[2] = 0; t[3] = 12;
+    t[4] = 31; t[5] = 12; t[6] = 0xEA; t[7] = 0x07;
+}
+
+std::string mc_lower_ascii(const std::string& s) {
+    std::string r = s;
+    for (char& c : r)
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return r;
+}
+
+std::string mc_norm_slashes(std::string s) {
+    for (char& c : s)
+        if (c == '\\') c = '/';
+    return s;
+}
+
+std::string mc_parent_path(const std::string& p) {
+    if (p.empty() || p == "/") return "/";
+    size_t slash = p.find_last_of('/');
+    if (slash == std::string::npos || slash == 0) return "/";
+    return p.substr(0, slash);
+}
+
+std::string mc_base_name(const std::string& p) {
+    if (p.empty() || p == "/") return std::string();
+    size_t slash = p.find_last_of('/');
+    return slash == std::string::npos ? p : p.substr(slash + 1);
+}
+
+std::string mc_join_path(const std::string& base, const std::string& input) {
+    std::string s = mc_norm_slashes(input);
+    std::string out;
+    if (s.empty() || s[0] != '/') {
+        if (base != "/" && !base.empty()) out = base;
+    }
+    size_t i = 0;
+    while (i <= s.size()) {
+        size_t j = s.find('/', i);
+        if (j == std::string::npos) j = s.size();
+        const std::string comp = s.substr(i, j - i);
+        if (comp.empty() || comp == ".") {
+            // skip
+        } else if (comp == "..") {
+            if (!out.empty()) {
+                const size_t slash = out.find_last_of('/');
+                if (slash == std::string::npos || slash == 0) out.clear();
+                else out.resize(slash);
+            }
+        } else {
+            out += '/';
+            out += comp;
+        }
+        if (j == s.size()) break;
+        i = j + 1;
+    }
+    return out.empty() ? "/" : out;
+}
+
+int mc_find_entry(const System::MemCardState& mc, const std::string& path) {
+    if (path == "/") return -2;  // virtual root
+    for (size_t i = 0; i < mc.entries.size(); i++)
+        if (mc.entries[i].path == path) return (int)i;
+    const std::string low = mc_lower_ascii(path);
+    for (size_t i = 0; i < mc.entries.size(); i++)
+        if (mc_lower_ascii(mc.entries[i].path) == low) return (int)i;
+    return -1;
+}
+
+std::string mc_canonical_path(const System::MemCardState& mc, const std::string& path, int idx) {
+    if (idx == -2) return "/";
+    if (idx >= 0 && (size_t)idx < mc.entries.size()) return mc.entries[idx].path;
+    return path;
+}
+
+bool mc_is_dir_idx(const System::MemCardState& mc, int idx) {
+    if (idx == -2) return true;
+    return idx >= 0 && (size_t)idx < mc.entries.size() && mc.entries[idx].is_dir;
+}
+
+std::vector<int> mc_children_of(const System::MemCardState& mc, const std::string& dir) {
+    std::vector<int> out;
+    const std::string want = mc_lower_ascii(dir);
+    for (size_t i = 0; i < mc.entries.size(); i++) {
+        std::string par = mc_parent_path(mc.entries[i].path);
+        if (mc_lower_ascii(par) == want) out.push_back((int)i);
+    }
+    return out;
+}
+
+bool mc_glob_match_ci(const char* pat, const char* str) {
+    // Iterative wildcard matcher with '*' and '?' (case-insensitive ASCII).
+    const char* star = nullptr;
+    const char* retry = nullptr;
+    while (*str) {
+        if (*pat == '*') {
+            star = pat++;
+            retry = str;
+        } else if (*pat == '?' || (*pat && mc_lower_ascii(std::string(1, *pat))[0] ==
+                                           mc_lower_ascii(std::string(1, *str))[0])) {
+            pat++;
+            str++;
+        } else if (star) {
+            pat = star + 1;
+            str = ++retry;
+        } else {
+            return false;
+        }
+    }
+    while (*pat == '*') pat++;
+    return *pat == 0;
+}
+
+std::string mc_string_from_send(const u8* send, u32 send_size, u32 off, u32 max_len) {
+    std::string s;
+    if (!send) return s;
+    for (u32 i = 0; i < max_len && off + i < send_size; i++) {
+        const char c = (char)send[off + i];
+        if (!c) break;
+        s.push_back(c);
+    }
+    return s;
+}
+
+void mc_write_ee(System& sys, u32 addr, const u8* data, u32 size) {
+    if (!addr || !data || !size) return;
+    for (u32 i = 0; i < size; i++) sys.bus.write8(addr + i, data[i]);
+}
+
+void mc_read_ee(System& sys, u32 addr, u8* data, u32 size) {
+    if (!data || !size) return;
+    for (u32 i = 0; i < size; i++) data[i] = addr ? sys.bus.read8(addr + i) : 0;
+}
+
+}  // namespace
+
+void System::memcard_ensure_loaded() {
+    if (memcard.loaded) return;
+    memcard.loaded = true;
+    if (!memcard.loader) return;
+    std::vector<u8> bytes;
+    if (!memcard.loader(bytes) || bytes.size() < 16) return;
+    if (memcmp(bytes.data(), "MCM1", 4) != 0) {
+        logf("[mc] save file has bad magic, starting with empty card\n");
+        return;
+    }
+    size_t off = 4;
+    auto rd32 = [&](u32& v) -> bool {
+        if (off + 4 > bytes.size()) return false;
+        memcpy(&v, bytes.data() + off, 4);
+        off += 4;
+        return true;
+    };
+    u32 ver = 0, fmt = 0, count = 0;
+    if (!rd32(ver) || !rd32(fmt) || !rd32(count) || ver != 1 || count > 4096) {
+        logf("[mc] save file is corrupt, starting with empty card\n");
+        return;
+    }
+    MemCardState tmp;
+    tmp.loaded = true;
+    tmp.formatted = fmt != 0;
+    tmp.cwd = "/";
+    tmp.entries.reserve(count);
+    for (u32 i = 0; i < count; i++) {
+        MemCardEntry e;
+        u32 plen = 0, dir = 0, attr = 0, dlen = 0;
+        if (!rd32(plen) || plen == 0 || plen > 1024 || off + plen > bytes.size()) {
+            logf("[mc] save file truncated at entry %u\n", i);
+            return;
+        }
+        e.path.assign((const char*)bytes.data() + off, plen);
+        off += plen;
+        if (!rd32(dir) || !rd32(attr)) return;
+        e.is_dir = dir != 0;
+        e.attr = attr;
+        if (off + 16 > bytes.size()) return;
+        memcpy(e.created, bytes.data() + off, 8); off += 8;
+        memcpy(e.modified, bytes.data() + off, 8); off += 8;
+        if (!rd32(dlen) || dlen > (32u << 20) || off + dlen > bytes.size()) return;
+        if (dlen) {
+            e.data.assign(bytes.begin() + (long)off, bytes.begin() + (long)(off + dlen));
+            off += dlen;
+        }
+        if (!e.is_dir && !dlen) e.data.clear();
+        if (e.path.empty() || e.path[0] != '/') e.path.insert(e.path.begin(), '/');
+        e.id = i + 1;
+        tmp.entries.push_back(std::move(e));
+    }
+    tmp.next_id = count + 1;
+    // Keep the frontend persistence callbacks: MemCardState holds them next to the card
+    // contents, so preserve them across the replacement of the card data.
+    auto loader = std::move(memcard.loader);
+    auto saver = std::move(memcard.saver);
+    memcard = std::move(tmp);
+    memcard.loader = std::move(loader);
+    memcard.saver = std::move(saver);
+    logf("[mc] loaded %u entries\n", count);
+}
+
+void System::memcard_persist() {
+    if (!memcard.saver) return;
+    std::vector<u8> bytes;
+    bytes.insert(bytes.end(), {'M', 'C', 'M', '1'});
+    put_u32(bytes, 1);
+    put_u32(bytes, memcard.formatted ? 1u : 0u);
+    put_u32(bytes, (u32)memcard.entries.size());
+    for (const auto& e : memcard.entries) {
+        put_u32(bytes, (u32)e.path.size());
+        bytes.insert(bytes.end(), e.path.begin(), e.path.end());
+        put_u32(bytes, e.is_dir ? 1u : 0u);
+        put_u32(bytes, e.attr);
+        bytes.insert(bytes.end(), e.created, e.created + 8);
+        bytes.insert(bytes.end(), e.modified, e.modified + 8);
+        put_u32(bytes, (u32)e.data.size());
+        bytes.insert(bytes.end(), e.data.begin(), e.data.end());
+    }
+    memcard.saver(bytes);
+}
+
 u32 System::sif_memcard_rpc(u32 rpc_number, const u8* send, u32 send_size,
                             std::vector<u8>& reply) {
     auto stat_reply = [&reply](s32 res) {
@@ -1235,86 +1524,661 @@ u32 System::sif_memcard_rpc(u32 rpc_number, const u8* send, u32 send_size,
         put_u32(reply, 0x20Au);  // mcserv version (game's libmc requires >= 0x20A)
         put_u32(reply, 0x20Eu);  // mcman version (game's libmc requires >= 0x20E)
     };
+    auto slot_ok = [&](u32 port, u32 slot) {
+        return sif.mc_present && port < 2 && slot < 4;
+    };
+    auto card_ready = [&]() -> s32 {
+        memcard_ensure_loaded();
+        if (!sif.mc_present) return (s32)kMcResFailDetect;
+        if (!memcard.formatted) return (s32)kMcResNoFormat;
+        return 0;
+    };
+    auto alloc_handle = [&](u32 entry_idx, u32 pos, bool rd, bool wr, bool is_dir) -> s32 {
+        for (size_t i = 0; i < memcard.handles.size(); i++) {
+            if (memcard.handles[i].used) continue;
+            if (i >= 32) break;
+            auto& h = memcard.handles[i];
+            h = MemCardHandle{};
+            h.used = true;
+            h.entry_id = memcard.entries[entry_idx].id;
+            h.pos = pos;
+            h.readable = rd;
+            h.writable = wr;
+            h.is_dir = is_dir;
+            return (s32)i;
+        }
+        if (memcard.handles.size() >= 32) return (s32)kMcResUpLimitHandle;
+        memcard.handles.emplace_back();
+        auto& h = memcard.handles.back();
+        h.used = true;
+        h.entry_id = memcard.entries[entry_idx].id;
+        h.pos = pos;
+        h.readable = rd;
+        h.writable = wr;
+        h.is_dir = is_dir;
+        return (s32)(memcard.handles.size() - 1);
+    };
+    auto find_entry_by_id = [&](u32 id) -> int {
+        for (size_t i = 0; i < memcard.entries.size(); i++)
+            if (memcard.entries[i].id == id) return (int)i;
+        return -1;
+    };
+    auto handle_valid = [&](s32 fd) -> MemCardHandle* {
+        if (fd < 0 || (size_t)fd >= memcard.handles.size()) return nullptr;
+        return memcard.handles[(size_t)fd].used ? &memcard.handles[(size_t)fd] : nullptr;
+    };
+    auto close_handles_for_id = [&](u32 id) {
+        for (auto& h : memcard.handles)
+            if (h.used && h.entry_id == id) h.used = false;
+    };
+
+    // Old MCSERV RPC numbering (ps2sdk libmc falls back to it if XMCSERV is absent).
+    // Map it onto the XMCSERV handlers below; the request layouts are identical except GET_INFO.
+    switch (rpc_number) {
+    case 0x70: rpc_number = 0xFE; break;  // INIT
+    case 0x71: rpc_number = 0x02; break;  // OPEN
+    case 0x72: rpc_number = 0x03; break;  // CLOSE
+    case 0x73: rpc_number = 0x05; break;  // READ
+    case 0x74: rpc_number = 0x06; break;  // WRITE
+    case 0x75: rpc_number = 0x04; break;  // SEEK
+    case 0x76: rpc_number = 0x0D; break;  // GET_DIR
+    case 0x77: rpc_number = 0x10; break;  // FORMAT
+    case 0x79: rpc_number = 0x0F; break;  // DELETE
+    case 0x7B: rpc_number = 0x0C; break;  // CH_DIR
+    case 0x7C: rpc_number = 0x0E; break;  // SET_INFO
+    case 0x7D: rpc_number = 0x33; break;  // ERASE_BLOCK (stubbed ok)
+    case 0x80: rpc_number = 0x11; break;  // UNFORMAT
+    default: break;
+    }
+
+    auto free_clusters = [&]() -> s32 {
+        u32 used = 0;
+        for (const auto& e : memcard.entries) {
+            if (e.is_dir) used += 1;
+            else used += (u32)((e.data.size() + 1023u) / 1024u);
+        }
+        return used >= 8000u ? 0 : (s32)(8000u - used);
+    };
+
     switch (rpc_number) {
     case 0xFE: {  // XMCSERV CMD_INIT
-        logf("[mc] init\n");
+        memcard_ensure_loaded();
+        logf("[mc] init -> 0\n");
         stat_reply(0);
         return 1;
     }
-    case 0x0A:  // XMCSERV FLUSH (new)
-    case 0x7A: {  // MCSERV FLUSH (old)
-        s32 fd = (s32)get_u32(send, send_size, 0);
-        s32 res = (fd < 0) ? -5 : 0;  // -5 = sceMcResDeniedPermit for invalid fd
-        logf("[mc] flush fd=%d -> %d\n", fd, res);
-        stat_reply(res);
-        return 1;
-    }
     case 0x01: {  // XMCSERV GET_INFO (new): mcGetInfo2
-        u32 port = get_u32(send, send_size, 4);
-        u32 slot = get_u32(send, send_size, 8);
-        u32 f_size = get_u32(send, send_size, 12);   // format requested
-        u32 f_off = get_u32(send, send_size, 16);    // free clusters requested
-        u32 f_orig = get_u32(send, send_size, 20);   // type requested
-        u32 param = get_u32(send, send_size, 28);
-        bool present = sif.mc_present && port < 2 && slot < 4;
-        bool formatted = present && sif.mc_formatted;
-        s32 type = present ? 2 : 0;  // sceMcTypePS2
-        s32 free_cl = formatted ? (s32)sif.mc_free_clusters : 0;
+        const u32 port = get_u32(send, send_size, 4);
+        const u32 slot = get_u32(send, send_size, 8);
+        const u32 f_size = get_u32(send, send_size, 12);   // formatted requested
+        const u32 f_off = get_u32(send, send_size, 16);    // free clusters requested
+        const u32 f_orig = get_u32(send, send_size, 20);   // card type requested
+        const u32 param = get_u32(send, send_size, 28);
+        const bool present = slot_ok(port, slot);
+        memcard_ensure_loaded();
+        const bool formatted = present && memcard.formatted;
+        const s32 type = present ? 2 : 0;  // sceMcTypePS2
+        const s32 free_cl = formatted ? free_clusters() : 0;
         if (param) {
-            for (u32 i = 0; i < 192; i++) bus.write8(param + i, 0);
+            u8 zero[192] = {};
+            mc_write_ee(*this, param, zero, sizeof(zero));
             if (f_orig > 0) bus.write32(param + 0, (u32)type);
             if (f_off > 0) bus.write32(param + 4, (u32)free_cl);
             if (f_size > 0) bus.write32(param + 144, formatted ? 1u : 0u);
         }
-        s32 res = present ? 0 : -12;  // McDetectCard2: 0 on success
+        const s32 res = present ? (formatted ? 0 : (s32)kMcResNoFormat)
+                                : (s32)kMcResFailDetect;
         logf("[mc] getinfo2 port=%u slot=%u type=%d free=%d formatted=%d -> %d\n",
              port, slot, type, free_cl, formatted ? 1 : 0, res);
         stat_reply(res);
         return 1;
     }
     case 0x78: {  // MCSERV GET_INFO (old)
-        u32 port = get_u32(send, send_size, 4);
-        u32 slot = get_u32(send, send_size, 8);
-        u32 f_size = get_u32(send, send_size, 12);   // type requested
-        u32 f_off = get_u32(send, send_size, 16);    // free requested
-        u32 param = get_u32(send, send_size, 28);
-        bool present = sif.mc_present && port < 2 && slot < 4;
-        bool formatted = present && sif.mc_formatted;
-        s32 type = present ? 2 : 0;
-        s32 free_cl = formatted ? (s32)sif.mc_free_clusters : 0;
+        const u32 port = get_u32(send, send_size, 4);
+        const u32 slot = get_u32(send, send_size, 8);
+        const u32 f_size = get_u32(send, send_size, 12);   // type requested
+        const u32 f_off = get_u32(send, send_size, 16);    // free requested
+        const u32 param = get_u32(send, send_size, 28);
+        const bool present = slot_ok(port, slot);
+        memcard_ensure_loaded();
+        const bool formatted = present && memcard.formatted;
+        const s32 type = present ? 2 : 0;
+        const s32 free_cl = formatted ? free_clusters() : 0;
         if (param) {
-            for (u32 i = 0; i < 64; i++) bus.write8(param + i, 0);
+            u8 zero[64] = {};
+            mc_write_ee(*this, param, zero, sizeof(zero));
             if (f_size > 0) bus.write32(param + 0, (u32)type);
             if (f_off > 0) bus.write32(param + 4, (u32)free_cl);
         }
-        s32 res = present ? 0 : -12;
+        const s32 res = present ? (formatted ? 0 : (s32)kMcResNoFormat)
+                                : (s32)kMcResFailDetect;
         logf("[mc] getinfo port=%u slot=%u type=%d free=%d -> %d\n",
              port, slot, type, free_cl, res);
         stat_reply(res);
         return 1;
     }
-    // The synthetic card is formatted but empty and read-only: directory queries succeed on
-    // the root, every named file or directory is reported as missing.
-    case 0x0C:    // XMCSERV CHDIR
-    case 0x0D: {  // XMCSERV GET_DIR: result is the number of entries
-        // Request: port, slot, flags, maxent, EE table, name[1024].
-        std::string name;
-        for (u32 i = 20; send && i < send_size && send[i]; i++) name.push_back((char)send[i]);
-        const bool root = name.find_first_not_of("/.*?") == std::string::npos;
-        const s32 res = !sif.mc_present ? -10 : (root ? 0 : -4);  // -4 = no such entry
-        logf("[mc] %s \"%s\" -> %d\n", rpc_number == 0x0C ? "chdir" : "getdir", name.c_str(), res);
+    case 0x02: {  // OPEN / MKDIR
+        const u32 port = get_u32(send, send_size, 0);
+        const u32 slot = get_u32(send, send_size, 4);
+        u32 flags = get_u32(send, send_size, 8);
+        const std::string name = mc_string_from_send(send, send_size, 20, 1024);
+        const s32 ready = card_ready();
+        if (ready) {
+            logf("[mc] open \"%s\" flags=%x -> %d (card)\n", name.c_str(), flags, ready);
+            stat_reply(ready);
+            return 1;
+        }
+        if (!slot_ok(port, slot) || name.empty()) {
+            logf("[mc] open \"%s\" flags=%x -> no entry\n", name.c_str(), flags);
+            stat_reply((s32)kMcResNoEntry);
+            return 1;
+        }
+        std::string path = mc_join_path(memcard.cwd, name);
+        const bool create_dir = (flags & kMcCreateDir) != 0;
+        const bool create_file = (flags & kMcCreateFile) != 0;
+        if (create_file) flags |= kMcAttrWriteable;
+
+        int pidx = mc_find_entry(memcard, mc_parent_path(path));
+        if (!mc_is_dir_idx(memcard, pidx)) {
+            logf("[mc] open \"%s\" flags=%x -> no parent\n", name.c_str(), flags);
+            stat_reply((s32)kMcResNoEntry);
+            return 1;
+        }
+        const std::string parent = mc_canonical_path(memcard, mc_parent_path(path), pidx);
+        const std::string base = mc_base_name(path);
+        if (base.empty() || base == "." || base == "..") {
+            stat_reply((s32)kMcResNoEntry);
+            return 1;
+        }
+        path = parent == "/" ? "/" + base : parent + "/" + base;
+        int idx = mc_find_entry(memcard, path);
+
+        if (create_dir) {
+            if (idx != -1) {
+                logf("[mc] mkdir \"%s\" -> exists\n", path.c_str());
+                stat_reply((s32)kMcResNoEntry);
+                return 1;
+            }
+            MemCardEntry e;
+            e.id = memcard.next_id++;
+            e.path = path;
+            e.is_dir = true;
+            e.attr = kMcDirMode | (flags & kMcAttrHidden);
+            mc_fill_time(e.created);
+            mc_fill_time(e.modified);
+            memcard.entries.push_back(std::move(e));
+            memcard_persist();
+            logf("[mc] mkdir \"%s\" -> 0\n", path.c_str());
+            stat_reply(0);
+            return 1;
+        }
+
+        if (create_file) {
+            if (idx >= 0 && memcard.entries[(size_t)idx].is_dir) {
+                stat_reply((s32)kMcResNoEntry);
+                return 1;
+            }
+            if (idx >= 0) {
+                MemCardEntry& e = memcard.entries[(size_t)idx];
+                close_handles_for_id(e.id);
+                e.id = memcard.next_id++;
+                e.is_dir = false;
+                e.attr = kMcFileMode | (flags & kMcAttrHidden);
+                e.data.clear();
+                mc_fill_time(e.created);
+                mc_fill_time(e.modified);
+                idx = (int)mc_find_entry(memcard, e.path);
+            } else {
+                MemCardEntry e;
+                e.id = memcard.next_id++;
+                e.path = path;
+                e.is_dir = false;
+                e.attr = kMcFileMode | (flags & kMcAttrHidden);
+                mc_fill_time(e.created);
+                mc_fill_time(e.modified);
+                memcard.entries.push_back(std::move(e));
+                idx = (int)memcard.entries.size() - 1;
+            }
+        } else if (idx < 0) {
+            logf("[mc] open \"%s\" flags=%x -> no entry\n", path.c_str(), flags);
+            stat_reply((s32)kMcResNoEntry);
+            return 1;
+        }
+
+        MemCardEntry& e = memcard.entries[(size_t)idx];
+        const bool is_dir = e.is_dir;
+        const bool rd = (flags & kMcAttrReadable) != 0;
+        const bool wr = (flags & kMcAttrWriteable) != 0;
+        if (!create_file) {
+            if (wr && !(e.attr & kMcAttrWriteable)) {
+                logf("[mc] open \"%s\" flags=%x -> denied (not writeable)\n", path.c_str(), flags);
+                stat_reply((s32)kMcResDeniedPermit);
+                return 1;
+            }
+            if (rd && !(e.attr & kMcAttrReadable)) {
+                logf("[mc] open \"%s\" flags=%x -> denied (not readable)\n", path.c_str(), flags);
+                stat_reply((s32)kMcResDeniedPermit);
+                return 1;
+            }
+        }
+        if (!is_dir && wr) {
+            for (const auto& h : memcard.handles) {
+                if (h.used && h.writable && h.entry_id == e.id) {
+                    logf("[mc] open \"%s\" flags=%x -> denied (already open for write)\n",
+                         path.c_str(), flags);
+                    stat_reply((s32)kMcResDeniedPermit);
+                    return 1;
+                }
+            }
+        }
+        const s32 fd = alloc_handle((u32)idx, 0, rd && !is_dir, wr && !is_dir, is_dir);
+        if (create_file) memcard_persist();
+        logf("[mc] open \"%s\" flags=%x fd=%d rd=%d wr=%d size=%zu%s -> %d\n",
+             path.c_str(), flags, fd, rd ? 1 : 0, wr ? 1 : 0, e.data.size(),
+             is_dir ? " (dir)" : "", fd);
+        stat_reply(fd);
+        return 1;
+    }
+    case 0x03: {  // CLOSE
+        const s32 fd = (s32)get_u32(send, send_size, 0);
+        MemCardHandle* h = handle_valid(fd);
+        s32 res = (s32)kMcResDeniedPermit;
+        if (h) {
+            h->used = false;
+            res = 0;
+            memcard_persist();
+        }
+        logf("[mc] close fd=%d -> %d\n", fd, res);
         stat_reply(res);
         return 1;
     }
-    case 0x02:    // OPEN
-    case 0x0E:    // SET_INFO
-    case 0x0F:    // DELETE
-        logf("[mc] rpc=%u -> no such entry\n", rpc_number);
-        stat_reply(-4);
+    case 0x04: {  // SEEK
+        const s32 fd = (s32)get_u32(send, send_size, 0);
+        const s32 offset = (s32)get_u32(send, send_size, 12);
+        const s32 origin = (s32)get_u32(send, send_size, 16);
+        MemCardHandle* h = handle_valid(fd);
+        if (!h) {
+            stat_reply((s32)kMcResDeniedPermit);
+            return 1;
+        }
+        int idx = find_entry_by_id(h->entry_id);
+        if (idx < 0) {
+            stat_reply((s32)kMcResNoEntry);
+            return 1;
+        }
+        s64 target = 0;
+        if (origin == 0) target = offset;
+        else if (origin == 2) target = (s64)memcard.entries[(size_t)idx].data.size() + offset;
+        else target = (s64)h->pos + offset;
+        if (target < 0) target = 0;
+        if (target > 0x7FFFFFFF) target = 0x7FFFFFFF;
+        h->pos = (u32)target;
+        stat_reply((s32)h->pos);
         return 1;
+    }
+    case 0x05: {  // READ
+        const s32 fd = (s32)get_u32(send, send_size, 0);
+        const s32 req_size = (s32)get_u32(send, send_size, 12);
+        const u32 buffer = get_u32(send, send_size, 24);
+        const u32 param = get_u32(send, send_size, 28);
+        MemCardHandle* h = handle_valid(fd);
+        if (!h || !h->readable || h->is_dir) {
+            logf("[mc] read fd=%d size=%d -> denied\n", fd, req_size);
+            stat_reply((s32)kMcResDeniedPermit);
+            return 1;
+        }
+        int idx = find_entry_by_id(h->entry_id);
+        if (idx < 0) {
+            stat_reply((s32)kMcResNoEntry);
+            return 1;
+        }
+        const MemCardEntry& e = memcard.entries[(size_t)idx];
+        u32 n = 0;
+        if (req_size > 0 && h->pos < e.data.size()) {
+            n = std::min<u32>((u32)req_size, (u32)(e.data.size() - h->pos));
+            if (buffer) {
+                for (u32 i = 0; i < n; i++) bus.write8(buffer + i, e.data[h->pos + i]);
+            }
+            h->pos += n;
+        }
+        if (param) {
+            u8 zero[192] = {};
+            mc_write_ee(*this, param, zero, sizeof(zero));
+        }
+        logf("[mc] read fd=%d size=%d -> %u (pos=%u/%zu)\n",
+             fd, req_size, n, h->pos, e.data.size());
+        stat_reply((s32)n);
+        return 1;
+    }
+    case 0x06: {  // WRITE
+        const s32 fd = (s32)get_u32(send, send_size, 0);
+        const s32 req_size = (s32)get_u32(send, send_size, 12);
+        const s32 origin = (s32)get_u32(send, send_size, 20);
+        const u32 buffer = get_u32(send, send_size, 24);
+        MemCardHandle* h = handle_valid(fd);
+        if (!h || !h->writable || h->is_dir) {
+            logf("[mc] write fd=%d size=%d origin=%d -> denied\n", fd, req_size, origin);
+            stat_reply((s32)kMcResDeniedPermit);
+            return 1;
+        }
+        int idx = find_entry_by_id(h->entry_id);
+        if (idx < 0) {
+            stat_reply((s32)kMcResNoEntry);
+            return 1;
+        }
+        MemCardEntry& e = memcard.entries[(size_t)idx];
+        u32 total = 0;
+        if (origin > 0) {
+            const u32 lead = std::min<u32>((u32)origin, 16u);
+            for (u32 i = 0; i < lead; i++) {
+                const u8 v = (send && 32u + i < send_size) ? send[32u + i] : 0;
+                const size_t at = (size_t)h->pos + i;
+                if (at >= e.data.size()) e.data.resize(at + 1, 0);
+                e.data[at] = v;
+            }
+            h->pos += lead;
+            total += lead;
+        }
+        if (req_size > 0) {
+            u32 body = (u32)req_size;
+            if (body > (16u << 20)) body = 16u << 20;
+            if (buffer) {
+                for (u32 i = 0; i < body; i++) {
+                    const u8 v = bus.read8(buffer + i);
+                    const size_t at = (size_t)h->pos + i;
+                    if (at >= e.data.size()) e.data.resize(at + 1, 0);
+                    e.data[at] = v;
+                }
+            } else {
+                const size_t at = (size_t)h->pos;
+                if (at + body > e.data.size()) e.data.resize(at + body, 0);
+            }
+            h->pos += body;
+            total += body;
+        }
+        mc_fill_time(e.modified);
+        memcard_persist();
+        logf("[mc] write fd=%d size=%d origin=%d -> %u (pos=%u size=%zu)\n",
+             fd, req_size, origin, total, h->pos, e.data.size());
+        stat_reply((s32)total);
+        return 1;
+    }
+    case 0x0A:
+    case 0x7A: {  // FLUSH
+        const s32 fd = (s32)get_u32(send, send_size, 0);
+        MemCardHandle* h = handle_valid(fd);
+        const s32 res = h ? 0 : (s32)kMcResDeniedPermit;
+        if (h) memcard_persist();
+        logf("[mc] flush fd=%d -> %d\n", fd, res);
+        stat_reply(res);
+        return 1;
+    }
+    case 0x0C: {  // CHDIR
+        const u32 port = get_u32(send, send_size, 0);
+        const u32 slot = get_u32(send, send_size, 4);
+        const u32 curdir_ptr = get_u32(send, send_size, 16);
+        const std::string name = mc_string_from_send(send, send_size, 20, 1024);
+        const s32 ready = card_ready();
+        if (ready || !slot_ok(port, slot)) {
+            stat_reply(ready ? ready : (s32)kMcResFailDetect);
+            return 1;
+        }
+        const std::string path = mc_join_path(memcard.cwd, name);
+        const int idx = mc_find_entry(memcard, path);
+        s32 res = (s32)kMcResNoEntry;
+        if (mc_is_dir_idx(memcard, idx)) {
+            memcard.cwd = mc_canonical_path(memcard, path, idx);
+            res = 0;
+            if (curdir_ptr) {
+                u8 out[1024] = {};
+                const size_t n = std::min<size_t>(memcard.cwd.size(), 1023);
+                memcpy(out, memcard.cwd.data(), n);
+                mc_write_ee(*this, curdir_ptr, out, 1024);
+            }
+        }
+        logf("[mc] chdir \"%s\" -> %d cwd=\"%s\"\n", name.c_str(), res, memcard.cwd.c_str());
+        stat_reply(res);
+        return 1;
+    }
+    case 0x0D: {  // GET_DIR
+        const u32 port = get_u32(send, send_size, 0);
+        const u32 slot = get_u32(send, send_size, 4);
+        const u32 flags = get_u32(send, send_size, 8);
+        s32 maxent = (s32)get_u32(send, send_size, 12);
+        const u32 table = get_u32(send, send_size, 16);
+        const std::string name = mc_string_from_send(send, send_size, 20, 1024);
+        const s32 ready = card_ready();
+        if (ready || !slot_ok(port, slot)) {
+            stat_reply(ready ? ready : (s32)kMcResFailDetect);
+            return 1;
+        }
+        if (maxent <= 0) {
+            logf("[mc] getdir \"%s\" maxent=%d -> 0\n", name.c_str(), maxent);
+            stat_reply(0);
+            return 1;
+        }
+        if ((flags & 1u) == 0 || !memcard.enum_valid) {
+            const std::string nn = mc_norm_slashes(name);
+            const size_t slash = nn.find_last_of('/');
+            std::string dir_part = "/";
+            std::string pattern = "*";
+            if (slash == std::string::npos) {
+                pattern = nn.empty() ? "*" : nn;
+                dir_part = "";
+            } else {
+                dir_part = nn.substr(0, slash);
+                if (dir_part.empty()) dir_part = "/";
+                pattern = nn.substr(slash + 1);
+                if (pattern.empty()) pattern = "*";
+            }
+            const std::string path = mc_join_path(memcard.cwd, dir_part);
+            const int idx = mc_find_entry(memcard, path);
+            if (!mc_is_dir_idx(memcard, idx)) {
+                logf("[mc] getdir \"%s\" flags=%x -> no dir\n", name.c_str(), flags);
+                stat_reply((s32)kMcResNoEntry);
+                return 1;
+            }
+            memcard.enum_dir = mc_canonical_path(memcard, path, idx);
+            memcard.enum_pattern = pattern;
+            memcard.enum_pos = 0;
+            memcard.enum_valid = true;
+        }
+        struct DirItem { std::string name; bool dot; int idx; };
+        std::vector<DirItem> items;
+        items.push_back(DirItem{".", true, -2});
+        items.push_back(DirItem{"..", true, -2});
+        for (int ci : mc_children_of(memcard, memcard.enum_dir)) {
+            const MemCardEntry& ce = memcard.entries[(size_t)ci];
+            if (ce.attr & kMcAttrHidden) continue;  // mcman hides hidden entries
+            items.push_back(DirItem{mc_base_name(ce.path), false, ci});
+        }
+        u32 count = 0;
+        while (maxent > 0 && memcard.enum_pos < items.size()) {
+            const DirItem& it = items[memcard.enum_pos++];
+            if (!mc_glob_match_ci(memcard.enum_pattern.c_str(), it.name.c_str())) continue;
+            u8 rec[64] = {};
+            if (it.dot) {
+                mc_fill_time(rec + 0);
+                mc_fill_time(rec + 8);
+                const u16 attr = (u16)kMcDirMode;
+                memcpy(rec + 20, &attr, 2);
+                memcpy(rec + 32, it.name.c_str(), std::min<size_t>(it.name.size(), 31));
+            } else {
+                const MemCardEntry& e = memcard.entries[(size_t)it.idx];
+                memcpy(rec + 0, e.created, 8);
+                memcpy(rec + 8, e.modified, 8);
+                const u32 sz = e.is_dir ? 0u : (u32)e.data.size();
+                memcpy(rec + 16, &sz, 4);
+                const u16 attr = (u16)e.attr;
+                memcpy(rec + 20, &attr, 2);
+                const std::string nm = it.name.substr(0, 31);
+                memcpy(rec + 32, nm.c_str(), nm.size());
+            }
+            if (table) mc_write_ee(*this, table + count * 64u, rec, 64);
+            count++;
+            maxent--;
+        }
+        if (memcard.enum_pos >= items.size()) memcard.enum_valid = false;
+        logf("[mc] getdir \"%s\" flags=%x maxent=%d -> %u\n", name.c_str(), flags, maxent, count);
+        stat_reply((s32)count);
+        return 1;
+    }
+    case 0x0E: {  // SET_INFO / RENAME
+        const u32 port = get_u32(send, send_size, 0);
+        const u32 slot = get_u32(send, send_size, 4);
+        const u32 flags = get_u32(send, send_size, 8);
+        const u32 info_ptr = get_u32(send, send_size, 16);
+        const std::string name = mc_string_from_send(send, send_size, 20, 1024);
+        const s32 ready = card_ready();
+        if (ready || !slot_ok(port, slot)) {
+            stat_reply(ready ? ready : (s32)kMcResFailDetect);
+            return 1;
+        }
+        const std::string path = mc_join_path(memcard.cwd, name);
+        const int idx = mc_find_entry(memcard, path);
+        if (idx < 0) {
+            logf("[mc] setinfo \"%s\" flags=%x -> no entry\n", name.c_str(), flags);
+            stat_reply((s32)kMcResNoEntry);
+            return 1;
+        }
+        u8 info[64] = {};
+        mc_read_ee(*this, info_ptr, info, sizeof(info));
+        MemCardEntry& e = memcard.entries[(size_t)idx];
+        s32 res = 0;
+        if (flags & kMcAttrFile) {  // rename (libmc uses flag 0x10)
+            std::string newbase;
+            for (u32 i = 32; i < 64 && info[i]; i++) newbase.push_back((char)info[i]);
+            if (newbase.empty() || newbase == "." || newbase == ".." ||
+                newbase.find('/') != std::string::npos || newbase.find('\\') != std::string::npos) {
+                res = (s32)kMcResNoEntry;
+            } else {
+                const std::string parent = mc_parent_path(e.path);
+                const std::string newpath = parent == "/" ? "/" + newbase : parent + "/" + newbase;
+                const int other = mc_find_entry(memcard, newpath);
+                if (other >= 0 && other != idx) {
+                    res = (s32)kMcResNoEntry;
+                } else {
+                    const std::string oldpath = e.path;
+                    e.path = newpath;
+                    if (e.is_dir) {
+                        for (auto& c : memcard.entries) {
+                            if (c.path.size() > oldpath.size() &&
+                                mc_lower_ascii(c.path.substr(0, oldpath.size())) == mc_lower_ascii(oldpath) &&
+                                c.path[oldpath.size()] == '/') {
+                                c.path = newpath + c.path.substr(oldpath.size());
+                            }
+                        }
+                    }
+                    memcard_persist();
+                }
+            }
+            logf("[mc] rename \"%s\" -> \"%s\" flags=%x -> %d\n", name.c_str(), newbase.c_str(), flags, res);
+        } else {
+            if (flags == 0xFEED) {
+                u16 attr = 0;
+                memcpy(&attr, info + 20, 2);
+                e.attr = attr;
+                memcpy(e.created, info + 0, 8);
+                memcpy(e.modified, info + 8, 8);
+            } else {
+                if (flags & kMcAttrExecutable) {
+                    u16 attr = 0;
+                    memcpy(&attr, info + 20, 2);
+                    e.attr = (e.attr & ~0x180Fu) | (attr & 0x180Fu);
+                }
+                if (flags & kMcCreateFile) {
+                    u16 attr = 0;
+                    memcpy(&attr, info + 20, 2);
+                    e.attr = (e.attr & ~0x380Fu) | (attr & 0x380Fu);
+                }
+                if (flags & kMcAttrReadable) memcpy(e.created, info + 0, 8);
+                if (flags & kMcAttrWriteable) memcpy(e.modified, info + 8, 8);
+            }
+            memcard_persist();
+            logf("[mc] setinfo \"%s\" flags=%x -> 0\n", name.c_str(), flags);
+        }
+        stat_reply(res);
+        return 1;
+    }
+    case 0x0F: {  // DELETE
+        const u32 port = get_u32(send, send_size, 0);
+        const u32 slot = get_u32(send, send_size, 4);
+        const std::string name = mc_string_from_send(send, send_size, 20, 1024);
+        const s32 ready = card_ready();
+        if (ready || !slot_ok(port, slot)) {
+            stat_reply(ready ? ready : (s32)kMcResFailDetect);
+            return 1;
+        }
+        const std::string path = mc_join_path(memcard.cwd, name);
+        const int idx = mc_find_entry(memcard, path);
+        s32 res = (s32)kMcResNoEntry;
+        if (idx >= 0) {
+            const MemCardEntry& e = memcard.entries[(size_t)idx];
+            if (e.is_dir && !mc_children_of(memcard, e.path).empty()) {
+                res = (s32)kMcResNotEmpty;
+            } else {
+                close_handles_for_id(e.id);
+                memcard.entries.erase(memcard.entries.begin() + idx);
+                memcard_persist();
+                res = 0;
+            }
+        }
+        logf("[mc] delete \"%s\" -> %d\n", name.c_str(), res);
+        stat_reply(res);
+        return 1;
+    }
+    case 0x10:    // FORMAT
+    case 0x11: {  // UNFORMAT
+        const u32 port = get_u32(send, send_size, 4);
+        const u32 slot = get_u32(send, send_size, 8);
+        memcard_ensure_loaded();
+        s32 res = (s32)kMcResFailDetect;
+        if (slot_ok(port, slot)) {
+            memcard.entries.clear();
+            memcard.handles.clear();
+            memcard.cwd = "/";
+            memcard.formatted = rpc_number == 0x10;
+            memcard.enum_valid = false;
+            memcard_persist();
+            res = 0;
+        }
+        logf("[mc] %s port=%u slot=%u -> %d\n", rpc_number == 0x10 ? "format" : "unformat",
+             port, slot, res);
+        stat_reply(res);
+        return 1;
+    }
+    case 0x12: {  // GET_ENT_SPACE
+        const u32 port = get_u32(send, send_size, 0);
+        const u32 slot = get_u32(send, send_size, 4);
+        const std::string name = mc_string_from_send(send, send_size, 20, 1024);
+        const s32 ready = card_ready();
+        if (ready || !slot_ok(port, slot)) {
+            stat_reply(ready ? ready : (s32)kMcResFailDetect);
+            return 1;
+        }
+        const std::string path = mc_join_path(memcard.cwd, name);
+        const int idx = mc_find_entry(memcard, path);
+        s32 res = (s32)kMcResNoEntry;
+        if (mc_is_dir_idx(memcard, idx)) {
+            const std::string dir = mc_canonical_path(memcard, path, idx);
+            const int used = (int)mc_children_of(memcard, dir).size() + 2;
+            res = std::max(0, 256 - used);
+        }
+        logf("[mc] getentspace \"%s\" -> %d\n", name.c_str(), res);
+        stat_reply(res);
+        return 1;
+    }
+    case 0x14: {  // CHANGE_PRIORITY
+        stat_reply(0);
+        return 1;
+    }
+    case 0x33: {  // CHECK_BLOCK
+        stat_reply(0);
+        return 1;
+    }
     default:
         logf("[mc] unhandled rpc=%u send=%u -> denied\n", rpc_number, send_size);
-        stat_reply(-5);
+        stat_reply((s32)kMcResDeniedPermit);
         return 1;
     }
 }
@@ -1715,10 +2579,10 @@ bool System::dare_load_image(const std::string& raw_path) {
         if (o + 4 > v.size()) return 0;
         return (u32)v[o] | ((u32)v[o + 1] << 8) | ((u32)v[o + 2] << 16) | ((u32)v[o + 3] << 24);
     };
-    if (rd(head, 0) != 0x434d6c64u) {
-        logf("[dare] open image \"%s\": bad magic %08x\n", disc.c_str(), rd(head, 0));
-        return false;
-    }
+    // The first dword is an archive magic/checksum that differs between .IMG files
+    // (SCM_P.IMG = 0x434d6c64, SCLM_P.IMG = 0x357a58e4, SC_P.IMG = 0x59d3b006); the header
+    // layout below is otherwise identical, so only the layout is validated.
+    const u32 magic = rd(head, 0);
     const u32 header_end = rd(head, 4);
     if (header_end < 0x800u || header_end > 0x1000000u) {
         logf("[dare] open image \"%s\": bad header size %08x\n", disc.c_str(), header_end);
@@ -1743,7 +2607,7 @@ bool System::dare_load_image(const std::string& raw_path) {
         return false;
     }
     const u32 count = (entries_end - entries_begin) / 0x30u;
-    if (count > 0x400u) {
+    if (count > 0x4000u) {
         logf("[dare] open image \"%s\": too many entries (%u)\n", disc.c_str(), count);
         return false;
     }
@@ -1793,13 +2657,13 @@ bool System::dare_load_image(const std::string& raw_path) {
         e.zipped = raw[i].zipped;
         e.unzipped = raw[i].unzipped;
         e.offset = raw[i].offset;
-        e.handle = 0x400u | i;
+        e.handle = 0x400u + i;
     }
     d.loaded = true;
     d.image_path = disc;
     d.image_handle = 3;  // synthetic IOP file fd returned by diGetImageFileHandle()
-    logf("[dare] image \"%s\" loaded: %u entries, header %u bytes, data base %06x\n",
-         disc.c_str(), count, header_end - 0x800u, rd(head, 0x14));
+    logf("[dare] image \"%s\" loaded: magic %08x, %u entries, header %u bytes, data base %06x\n",
+         disc.c_str(), magic, count, header_end - 0x800u, rd(head, 0x14));
     return true;
 }
 
@@ -1904,8 +2768,8 @@ u32 System::sif_dare_rpc(u32 rpc_number, const u8* send, u32 send_size,
         return nullptr;
     };
     auto find_by_handle = [&](u32 h) -> Sif::DareEntry* {
-        if (!d.loaded || (h & ~0x3ffu) != 0x400u) return nullptr;
-        const u32 idx = h & 0x3ffu;
+        if (!d.loaded || h < 0x400u) return nullptr;
+        const u32 idx = h - 0x400u;
         if (idx >= d.entries.size()) return nullptr;
         return &d.entries[idx];
     };
@@ -1945,7 +2809,7 @@ u32 System::sif_dare_rpc(u32 rpc_number, const u8* send, u32 send_size,
         put_u32(reply, e ? e->handle : 0xffffffffu);
         if (e)
             logf("[dare] diSearchFile \"%s\" -> %08x (entry %u: zipped=%u unzipped=%u offset=%llu flag=%u)\n",
-                 path.c_str(), e->handle, e->handle & 0x3ffu, e->zipped, e->unzipped,
+                 path.c_str(), e->handle, e->handle - 0x400u, e->zipped, e->unzipped,
                  (unsigned long long)e->offset, e->flag);
         else
             logf("[dare] diSearchFile \"%s\" NOT FOUND\n", path.c_str());
@@ -1957,7 +2821,7 @@ u32 System::sif_dare_rpc(u32 rpc_number, const u8* send, u32 send_size,
         if (!e) {
             logf("[dare] diSearchInfo \"%s\" NOT FOUND\n", path.c_str());
             reply.assign(20, 0);
-            put_u32(reply, 0xffffffffu);
+            fio_set32(reply, 0, 0xffffffffu);
             return 1;
         }
         put_u32(reply, e->handle);
@@ -2109,6 +2973,29 @@ u32 System::sif_iop_rpc_call(u32 sid, u32 rpc_number, const u8* send, u32 send_s
                             (rpc_number == 2u && send_size >= 0x20u) ||
                             (rpc_number == 4u && send_size >= 0x1cu);
         if (custom) return fileio_rpc_custom(rpc_number, send, send_size, reply);
+    }
+    if (sid == 0x80000003u) {
+        // IOP system service: IOP heap allocator used by games (e.g. Splinter Cell's
+        // sound renderer requests a 64 KiB buffer through rpc 1). The returned address
+        // is an opaque IOP pointer that is only handed back to other RPCs.
+        if (rpc_number == 1u) {
+            const u32 size = get_u32(send, send_size, 0);
+            const u32 rounded = std::max<u32>(64u, (size + 63u) & ~63u);
+            const u32 addr = sif.iop_heap_next;
+            sif.iop_heap_next += rounded;
+            logf("[sif] IOP heap alloc %u -> %08x\n", size, addr);
+            put_u32(reply, addr);
+            return 1;
+        }
+        if (rpc_number == 2u) {
+            logf("[sif] IOP heap free %08x\n", get_u32(send, send_size, 0));
+            put_u32(reply, 1u);
+            return 1;
+        }
+        if (rpc_number == 4u) {
+            put_u32(reply, 1u);
+            return 1;
+        }
     }
     if (sid == 0x80000006u && rpc_number == 255u) {
         // IOP firmware version as four ASCII characters ("2800" = IOPRP280.IMG).
@@ -2293,7 +3180,11 @@ void System::sif_iop_receive(u32 src, u32 dst, u32 size, u32 attr) {
     if (words > 16) words = 16;
     for (u32 i = 0; i < words; i++) req[i] = bus.read32(src + i * 4u);
 
-    if (cid == 0x80000002u) {  // SIF_CMD_INIT_CMD
+    if (cid == 0x80000000u) {  // SIF_CMD_CHANGE_ADDR: relocate the EE command buffer
+        u32 addr = (psize >= 20) ? bus.read32(src + 16) : 0;
+        logf("[sif] SIF_CMD_CHANGE_ADDR %08x -> %08x\n", sif.ee_pktbuf, addr);
+        if (addr) sif.ee_pktbuf = addr;
+    } else if (cid == 0x80000002u) {  // SIF_CMD_INIT_CMD
         if (opt == 0) {
             if (psize >= 20) sif.ee_pktbuf = bus.read32(src + 16);
             logf("[sif] SIFCMD init, EE packet buffer=%08x\n", sif.ee_pktbuf);
@@ -2447,6 +3338,17 @@ void System::sif_iop_receive(u32 src, u32 dst, u32 size, u32 attr) {
 void System::start_main(u32 pc, u32 gp, u32 sp, u32 a0) {
     threads.clear();
     semas.clear();
+    // ExecPS2 starts a fresh program: user-installed interrupt handlers from the previous
+    // program must not survive (their code/data may be gone). The kernel resets INTC state.
+    handlers.clear();
+    irq_frames.clear();
+    in_irq = false;
+    i_stat = 0;
+    i_mask = 0;
+    intc_delay = 0;
+    for (auto& ch : dmac) ch = DmacChannel{};
+    d_ctrl = d_stat = d_pcr = d_sqwc = d_rbsr = d_rbor = d_stadr = 0;
+    d_enable_w = 0;
     GuestThread t;
     t.id = 1;
     t.used = true;
@@ -2478,6 +3380,19 @@ void System::start_main(u32 pc, u32 gp, u32 sp, u32 a0) {
 }
 
 void System::exec_ps2(u32 entry, u32 gp, int argc, u32 argv_ptr) {
+    std::vector<std::string> args;
+    int n = std::max(0, std::min(argc, 16));
+    args.reserve((size_t)n);
+    for (int i = 0; i < n; i++) {
+        u32 p = argv_ptr ? bus.read32(argv_ptr + (u32)i * 4) : 0;
+        std::string s;
+        if (p) read_cstr(*this, p, s, 1024);
+        args.push_back(std::move(s));
+    }
+    exec_ps2_args(entry, gp, args);
+}
+
+void System::exec_ps2_args(u32 entry, u32 gp, const std::vector<std::string>& args) {
     // The memory image may have changed (e.g. _LoadExecPS2): drop translated blocks so
     // they are recompiled from the current program bytes.
     ee_jit_flush();
@@ -2489,26 +3404,25 @@ void System::exec_ps2(u32 entry, u32 gp, int argc, u32 argv_ptr) {
     //   struct sargs_start { s32 pid; struct sargs { s32 argc; char* argv[16]; char payload[256]; } args; }
     args_addr = kSargsAddr;
     u32 base = args_addr;
+    int argc = std::min((int)args.size(), 16);
+    if (argc < 0) argc = 0;
     bus.write32(base + 0, 0);
-    bus.write32(base + 4, (u32)(argc < 0 ? 0 : argc));
+    bus.write32(base + 4, (u32)argc);
     u32 str_ptr = base + 0x200u;
-    int n = std::min(argc, 16);
-    for (int i = 0; i < n; i++) {
-        u32 p = argv_ptr ? bus.read32(argv_ptr + (u32)i * 4) : 0;
-        u32 out = str_ptr;
-        if (p) {
-            for (int k = 0; k < 1024; k++) {
-                u8 ch = bus.read8(p + (u32)k);
-                bus.write8(str_ptr + (u32)k, ch);
-                if (ch == 0) break;
-                if (k == 1023) bus.write8(str_ptr + 1023, 0);
-            }
-            str_ptr = align_up(str_ptr + 1024, 4);
-            if (str_ptr > base + 0x3000) { str_ptr = out; out = 0; }
+    const u32 str_limit = base + 0x3000u;
+    for (int i = 0; i < argc; i++) {
+        std::string s = args[(size_t)i];
+        if (s.size() > 1023) s.resize(1023);
+        if (str_ptr + (u32)s.size() + 1 > str_limit) {
+            bus.write32(base + 8 + (u32)i * 4, 0);
+            continue;
         }
-        bus.write32(base + 8 + (u32)i * 4, out);
+        bus.write32(base + 8 + (u32)i * 4, str_ptr);
+        for (size_t k = 0; k < s.size(); k++) bus.write8(str_ptr + (u32)k, (u8)s[k]);
+        bus.write8(str_ptr + (u32)s.size(), 0);
+        str_ptr = align_up(str_ptr + (u32)s.size() + 1, 4);
     }
-    for (int i = n; i < 16; i++) bus.write32(base + 8 + (u32)i * 4, 0);
+    for (int i = argc; i < 16; i++) bus.write32(base + 8 + (u32)i * 4, 0);
     start_main(entry, gp, kRamEnd, args_addr);
 }
 
@@ -2594,12 +3508,20 @@ void System::run_slice() {
 #if defined(__aarch64__) || defined(_M_ARM64)
     if (ee_jit_ready() && !c.stop) {
         ee_jit_run(c, budget);
-        // If the JIT could not translate the block (code buffer full, oversize block),
-        // fall back to the interpreter for the remainder of this slice.
+        // If the JIT could not translate the block (oversize block), fall back to the
+        // interpreter for the remainder of this slice. The fallback must keep the same
+        // interrupt-delivery countdown as the interpreter-only path, otherwise a pending
+        // INTC line is never taken and guest poll loops spin forever.
         if (!c.stop && c.slice_left > 0) {
             u32 left = c.slice_left;
             if (left > budget) left = budget;
-            for (u32 i = 0; i < left && !c.stop; i++) ee_step(c);
+            for (u32 i = 0; i < left && !c.stop; i++) {
+                ee_step(c);
+                if (intc_delay && --intc_delay == 0 && !c.stop) {
+                    check_irq(c);
+                    if (in_irq) break;
+                }
+            }
         }
     } else
 #endif
@@ -2940,21 +3862,31 @@ void System::syscall(EeCpu& c) {
             std::string path;
             read_cstr(*this, a0, path);
             logf("[kernel] LoadExecPS2(\"%s\", argc=%d)\n", path.c_str(), (s32)a1);
+            // Snapshot the caller's argument strings before loading the next ELF,
+            // whose segments may overwrite the caller's memory.
+            // The PS2 kernel passes the executable path as argv[0] to the new program
+            // and shifts the caller-supplied arguments to argv[1..argc].
+            std::vector<std::string> args;
+            args.push_back(path);
+            int log_argc = a2 ? std::max(0, std::min((int)a1, 16)) : 0;
+            int keep = std::min(log_argc, 15);  // path + 15 args = sargs argv[16]
+            for (int i = 0; i < log_argc; i++) {
+                u32 p = bus.read32(a2 + (u32)i * 4);
+                if (!p) {
+                    logf("[kernel]   argv[%d]=null\n", i);
+                    if (i < keep) args.emplace_back();
+                    continue;
+                }
+                std::string s;
+                read_cstr(*this, p, s, 256);
+                logf("[kernel]   argv[%d]=\"%s\"\n", i, s.c_str());
+                if (i < keep) args.push_back(std::move(s));
+            }
             std::vector<u8> data;
             if (file_loader && file_loader(path, data)) {
                 u32 entry = 0, gp = 0;
                 if (elf_load_image(*this, data.data(), data.size(), entry, gp)) {
-                    int argc = (int)a1;
-                    u32 argv_copy = 0;
-                    if (a2) {
-                        argv_copy = 0x00018000u;
-                        for (int i = 0; i < 16; i++) {
-                            u32 p = bus.read32(a2 + (u32)i * 4);
-                            bus.write32(argv_copy + (u32)i * 4, p);
-                            if (!p) { if (i >= argc) break; }
-                        }
-                    }
-                    exec_ps2(entry, gp, argc, argv_copy);
+                    exec_ps2_args(entry, gp, args);
                     break;
                 }
             }
@@ -2967,7 +3899,6 @@ void System::syscall(EeCpu& c) {
         case 0x07: {  // _ExecPS2(entry, gp, argc, argv)
             u32 entry = a0, gp = a1;
             int argc = (int)a2;
-            u32 argv_copy = 0;
             logf("[kernel] ExecPS2(entry=%08x, gp=%08x, argc=%d)\n", entry, gp, argc);
             if (entry == 0) {
                 // The kernel treats a null entry point as the default ELF entry.
@@ -2975,14 +3906,16 @@ void System::syscall(EeCpu& c) {
                 exit_requested = true; halt_cpu = true; exit_code = -1;
                 break;
             }
-            if (a3) {
-                argv_copy = 0x00018000u;
-                for (int i = 0; i < 16; i++) {
-                    u32 p = bus.read32(a3 + (u32)i * 4);
-                    bus.write32(argv_copy + (u32)i * 4, p);
-                }
+            std::vector<std::string> args;
+            int n = a3 ? std::max(0, std::min(argc, 16)) : 0;
+            args.reserve((size_t)n);
+            for (int i = 0; i < n; i++) {
+                u32 p = bus.read32(a3 + (u32)i * 4);
+                std::string s;
+                if (p) read_cstr(*this, p, s, 1024);
+                args.push_back(std::move(s));
             }
-            exec_ps2(entry, gp, argc, argv_copy);
+            exec_ps2_args(entry, gp, args);
             break;
         }
         case 0x0A:  // AddSbusIntcHandler (not emulated beyond returning a handle)
@@ -3139,7 +4072,7 @@ void System::syscall(EeCpu& c) {
             t.ctx.gpr[4][0] = sext32to64(a1);
             t.ctx.gpr[2][0] = 0;
             t.ctx.pc = t.entry;
-            t.ctx.gpr[30][0] = sext32to64(thread_exit_addr);
+            t.ctx.gpr[31][0] = sext32to64(thread_exit_addr);
             t.status = kThReady;
             logf("[kernel] StartGuestThread id=%u arg=%08x entry=%08x prio=%u cur=%u pc=%08x\n",
                  a0, a1, t.entry, t.priority, current_thread, c.pc);
@@ -3338,7 +4271,19 @@ void System::syscall(EeCpu& c) {
             t->gp = gp;
             c.gpr[28][0] = sext32to64(gp);
             c.gpr[29][0] = sext32to64(sp);
-            c.gpr[30][0] = sext32to64(root ? root : thread_exit_addr);
+            c.gpr[31][0] = sext32to64(root ? root : thread_exit_addr);
+            // a3 points to the Sony-runtime `_args` buffer: s32 argc followed by
+            // char* argv[]. Copy the current program's saved argv there (the kernel
+            // leaves the strings themselves in place).
+            const u32 args_buf = a3;
+            if (args_buf) {
+                const u32 src_argc = bus.read32(args_addr + 4);
+                const u32 n = std::min<u32>(src_argc, 32);
+                bus.write32(args_buf, n);
+                for (u32 i = 0; i < n; i++)
+                    bus.write32(args_buf + 4 + i * 4, bus.read32(args_addr + 8 + i * 4));
+                bus.write32(args_buf + 4 + n * 4, 0);
+            }
             set_gpr32(c, 2, sp);
             break;
         }

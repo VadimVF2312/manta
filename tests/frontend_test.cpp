@@ -19,21 +19,33 @@ int main(int argc, char** argv) {
     // Round trip.
     Settings a;
     a.width = 1920; a.height = 1080; a.aspect = kAspect16x9; a.filter = kFilterNearest; a.layout = kLayoutLetters;
+    a.renderer = kRendererSoftware;
     a.fullscreen = a.show_fps = true; a.frame_limit = false;
     a.bind(14, 'P');
     CHECK(a.save(path));
     Settings b;
     CHECK(b.load(path));
     CHECK(b.width == 1920 && b.height == 1080 && b.aspect == kAspect16x9 && b.filter == kFilterNearest);
-    CHECK(b.layout == kLayoutLetters && b.fullscreen && b.show_fps && !b.frame_limit);
+    CHECK(b.layout == kLayoutLetters && b.renderer == kRendererSoftware && b.fullscreen && b.show_fps && !b.frame_limit);
     CHECK(std::equal(a.keys, a.keys + kInputCount, b.keys));
 
     // Damaged values keep the defaults.
-    { std::ofstream f(path); f << "width=9\nheight=abc\naspect=7\nfilter=-1\nkey_cross=999\nnonsense\n=\nshow_fps=1\r\n"; }
+    { std::ofstream f(path); f << "width=9\nheight=abc\naspect=7\nfilter=-1\nrenderer=7\nkey_cross=999\nnonsense\n=\nshow_fps=1\r\n"; }
     Settings c, d;
     CHECK(c.load(path));
     CHECK(c.width == d.width && c.height == d.height && c.aspect == d.aspect && c.filter == d.filter);
+    CHECK(c.renderer == d.renderer && c.renderer == kRendererOpenGL);
     CHECK(c.keys[14] == d.keys[14] && c.show_fps);
+    CHECK(c.layout == kLayoutLetters);
+    // Old config files saved the positional default without a version marker; migrate once.
+    { std::ofstream f(path); f << "# Manta settings\nlayout=0\n"; }
+    Settings old_cfg;
+    CHECK(old_cfg.load(path) && old_cfg.layout == kLayoutLetters);
+    // Once saved by this version, an explicit positional choice is preserved.
+    old_cfg.layout = kLayoutPosition;
+    CHECK(old_cfg.save(path));
+    Settings pos_cfg;
+    CHECK(pos_cfg.load(path) && pos_cfg.layout == kLayoutPosition);
     CHECK(!d.load(path + ".missing"));
     std::remove(path.c_str());
 

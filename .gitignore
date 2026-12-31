@@ -1,5 +1,13 @@
 # PC build output
 build_pc/
+build_a64/
+/saves/
+# PC GUI build and files it creates next to the executable
+/Manta.exe
+/manta.ini
+/manta.log
+/manta_recent.txt
+/screenshots/
 
 # Switch build output
 switch/build/

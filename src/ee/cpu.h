@@ -117,6 +117,10 @@ static inline u32 fp_to_bits(f32 f) { u32 b; memcpy(&b, &f, 4); return b; }
 
 // Interpreter: execute the instruction at c.pc (updates c.pc, branch state, c.stop).
 void ee_step(EeCpu& c);
+// Optional ring buffer of the most recent interpreter PCs (crash diagnostics).
+// Recording is off by default; meta packs (thread << 8) | in_irq.
+void ee_pc_hist_enable(bool on);
+int ee_pc_hist_get(u32* pcs, u32* meta, int max);  // oldest first, returns count
 // Execute one already-fetched instruction at address `cur`, with full PC/delay-slot rules.
 void ee_exec(EeCpu& c, u32 insn, u32 cur);
 // Slow-path single instruction used by translated code for rare ops. It performs the
@@ -152,6 +156,7 @@ extern "C" u32 ee_jit_used();
 extern "C" bool ee_jit_ready();
 extern "C" bool ee_jit_lookup(u32 pc, u32* off);
 extern "C" u32 ee_jit_issued_count();
+extern "C" u32 ee_jit_cache_reclaims();  // times the code buffer was reclaimed after filling up
 
 // MMI helpers (mmi.cpp).
 void ee_mmi(EeCpu& c, u32 insn);

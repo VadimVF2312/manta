@@ -32,6 +32,13 @@ static inline u64 rd64(const u8* p) { u64 v; memcpy(&v, p, 8); return v; }
 static inline void wr16(u8* p, u16 v) { memcpy(p, &v, 2); }
 static inline void wr32(u8* p, u32 v) { memcpy(p, &v, 4); }
 static inline void wr64(u8* p, u64 v) { memcpy(p, &v, 8); }
+static inline u64 bswap64(u64 v) {
+#if defined(_MSC_VER)
+    return _byteswap_uint64(v);
+#else
+    return __builtin_bswap64(v);
+#endif
+}
 
 static inline u32 align_up(u32 v, u32 a) { return (v + a - 1) & ~(a - 1); }
 static inline u64 align_up64(u64 v, u64 a) { return (v + a - 1) & ~(a - 1); }
