@@ -2998,9 +2998,9 @@ void System::syscall(EeCpu& c) {
             IntcHandler h;
             h.fn = a1;
             h.cause = a0 & 31;
-            h.arg = gpr32(c, 8);
+            h.arg = a3;
             h.gp = gpr32(c, 28);
-            h.flag = gpr32(c, 9);
+            h.flag = gpr32(c, 8);
             h.used = true;
             h.dmac = dmac;
             h.enabled = true;
