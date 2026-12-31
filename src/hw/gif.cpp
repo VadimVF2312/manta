@@ -13,6 +13,7 @@ inline void gif_finish_packet(Gif& g) {
     g.cnt = 0;
     g.stat &= ~0x00000E00u;  // path idle
     g.stat &= ~(1u << 9);
+    if (g.trace_seq) g.trace[(g.trace_seq - 1) & 7].finished = true;
 }
 
 // Handle one 128-bit PACKED data quadword for register descriptor `reg`.
@@ -35,8 +36,8 @@ void gif_packed_write(System& s, u32 reg, const u32 w[4]) {
             s.gs_write_reg(0x01, (s.gs.rgbaq & 0xFFFFFFFFull) | q);
             break;
         }
-        case 0x3: {  // UV: U=w0[13:0], V=w1[13:0]
-            u64 uv = (u64)(w[0] & 0x3FFFu) | ((u64)(w[1] & 0x3FFFu) << 32);
+        case 0x3: {  // UV: U=w0[13:0], V=w1[13:0] -> GS layout U bits 0-15, V bits 16-31
+            u64 uv = (u64)(w[0] & 0x3FFFu) | ((u64)(w[1] & 0x3FFFu) << 16);
             s.gs_write_reg(0x03, uv);
             break;
         }
@@ -67,6 +68,12 @@ void gif_packed_write(System& s, u32 reg, const u32 w[4]) {
         case 0x0E: {  // A+D: data = w0,w1 ; register address = w2[7:0]
             u64 data = (u64)w[0] | ((u64)w[1] << 32);
             u32 addr = w[2] & 0xFFu;
+            static int dbg_ad = 0;
+            if (dbg_ad < 20) {
+                dbg_ad++;
+                std::fprintf(stderr, "[dbgad] w0=%08x w1=%08x w2=%08x w3=%08x addr=%02x data=%016llx\n",
+                             w[0], w[1], w[2], w[3], addr, (unsigned long long)data);
+            }
             if (addr != 0x0F) s.gs_write_reg(addr, data);
             break;
         }
@@ -89,6 +96,8 @@ void System::gif_reset() {
 
 void System::gif_tag(u64 lo, u64 hi) {
     Gif& g = gif;
+    g.trace_seq++;
+    g.trace[(g.trace_seq - 1) & 7] = Gif::TagTrace{lo, hi, 0, false};
     g.tag[0] = (u32)lo;
     g.tag[1] = (u32)(lo >> 32);
     g.tag[2] = (u32)hi;
@@ -151,6 +160,7 @@ void System::gif_push_qword(u64 q) {
         return;
     }
 
+    if (g.trace_seq) g.trace[(g.trace_seq - 1) & 7].qwords++;
     switch (g.flg) {
         case 0: {  // PACKED: two qwords per register slot
             if (!g.have_data_lo) {

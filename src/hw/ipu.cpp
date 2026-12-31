@@ -5,9 +5,11 @@
 // the bitstream was really consumed (libmpeg saves and restores the DMA state from them). When
 // the input runs dry in the middle of a macroblock, the command rolls back to the start of that
 // macroblock, stays BUSY and resumes when more data arrives.
-#include "../system.h"
+#include "bus.h"
+#include "system.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace {
 
@@ -231,6 +233,54 @@ void idct(const s32 in[64], s16 out[64]) {
 // ---------------------------------------------------------------------------------------------
 // Decoder: one command execution attempt
 // ---------------------------------------------------------------------------------------------
+
+// Temporary diagnostic: dump YCbCr input and RGB32 output of selected full-frame CSC commands.
+FILE* g_csc_in = nullptr;
+FILE* g_csc_out = nullptr;
+int g_csc_dump_id = 0;
+int dump_csc_begin(u32 mbc, System& s) {
+    if (mbc != 0x340) return 0;
+    static int idx = 0;
+    idx++;
+    s.ipu.csc_frames = (u64)idx;
+    if (idx >= 20 && idx <= 62) {
+        char name[128];
+        std::snprintf(name, sizeof(name), "tests/research/csci_%03d.bin", idx);
+        g_csc_in = std::fopen(name, "wb");
+        if (idx == 29 || idx == 31 || idx == 51) {
+            std::snprintf(name, sizeof(name), "tests/research/csco_%03d.bin", idx);
+            g_csc_out = std::fopen(name, "wb");
+        } else {
+            g_csc_out = nullptr;
+        }
+        g_csc_dump_id = idx;
+        std::fprintf(stderr, "[dbgipu] CSC dump #%d start\n", idx);
+        return idx;
+    }
+    return 0;
+}
+void dump_csc_mb(int, u32, const u8* raw) {
+    if (g_csc_in) std::fwrite(raw, 1, 384, g_csc_in);
+}
+void dump_csc_out_mb(int, u32, const u8* data, size_t n) {
+    if (g_csc_out) std::fwrite(data, 1, n, g_csc_out);
+}
+void dump_csc_abort(int) {
+    if (g_csc_in) { std::fclose(g_csc_in); g_csc_in = nullptr; }
+    if (g_csc_out) { std::fclose(g_csc_out); g_csc_out = nullptr; }
+    g_csc_dump_id = 0;
+}
+void dump_csc_end(int) {
+    if (g_csc_in) { std::fclose(g_csc_in); g_csc_in = nullptr; }
+    if (g_csc_out) { std::fclose(g_csc_out); g_csc_out = nullptr; }
+    std::fprintf(stderr, "[dbgipu] CSC dump #%d end\n", g_csc_dump_id);
+    if (g_csc_dump_id == 30) {
+        g_watch_lo = 0x613bc0; g_watch_hi = 0x613bc0 + 0x40000; g_watch_budget = 120;
+        std::fprintf(stderr, "[dbgipu] enabling watch on frame buffer\n");
+    }
+    g_csc_dump_id = 0;
+}
+
 class Decoder {
 public:
     Decoder(System& sys) : s(sys), ipu(sys.ipu), t(tables()) {}
@@ -359,16 +409,15 @@ private:
             }
             i += run;
             if (i > 63) { bad = true; break; }
-            const int j = scan[i++];
+            const int j = scan[i];
             const int mag = level < 0 ? -level : level;
-            int val = intra ? (mag * ipu.st.qscale * matrix[j]) >> 4
-                            : ((2 * mag + 1) * ipu.st.qscale * matrix[j]) >> 5;
+            int val = intra ? (mag * ipu.st.qscale * matrix[i]) >> 4
+                            : ((2 * mag + 1) * ipu.st.qscale * matrix[i]) >> 5;
             if (mpeg1 && val && !(val & 1)) val--;  // MPEG-1 oddification
             val = level < 0 ? -val : val;
             c[j] = std::clamp(val, -2048, 2047);
-            parity += c[j];
+            i++;
         }
-        if (!mpeg1 && !(parity & 1)) c[63] ^= 1;  // MPEG-2 mismatch control
         if (!starved) idct(c, out);
     }
 
@@ -428,6 +477,15 @@ private:
         } else if (!finish_stream(cbp)) {
             return rollback();
         }
+        {
+            static int dbg_bd = 0;
+            if (dbg_bd < 6) {
+                dbg_bd++;
+                std::fprintf(stderr, "[dbgipu] BDEC cmd=%08x intra=%d field=%d cbp=%02x mb[0..15]:", cmd, (int)intra, (int)((cmd>>25)&1), cbp);
+                for (int i = 0; i < 16; i++) std::fprintf(stderr, " %d", (int)mb[i]);
+                std::fprintf(stderr, " | Y8:%d Y16:%d Cb:%d Cr:%d\n", (int)mb[0], (int)mb[128], (int)mb[256], (int)mb[320]);
+            }
+        }
         s.ipu_out_append((const u8*)mb, sizeof(mb));
         return true;
     }
@@ -478,7 +536,14 @@ private:
         int value = 0;
         switch ((ipu.cmd >> 26) & 3u) {
             case 0: value = vlc(t.mba); break;
-            case 1: value = vlc(t.mb[pct >= 1 && pct <= 4 ? pct - 1 : 0]); break;
+            case 1: {
+                const int p = pct >= 1 && pct <= 4 ? (int)pct - 1 : 0;
+                value = vlc(t.mb[p]);
+                // The IPU reports the motion type inline for frame-predicted P/B macroblocks.
+                if (value && p == 1 && (value & kForward)) value |= 0x80;  // MC_FRAME
+                if (value && p == 2) value |= 0x80;
+                break;
+            }
             case 2:
                 value = vlc(t.motion);
                 if (value && get(1)) value = -value;
@@ -501,7 +566,7 @@ private:
         u8 m[64];
         if (!read_bytes(m, 64)) return rollback();
         u8* dst = (ipu.cmd & (1u << 27)) ? ipu.niq : ipu.iq;
-        for (int i = 0; i < 64; i++) dst[kZigzag[i]] = m[i];
+        std::memcpy(dst, m, 64);  // raw stream order, indexed by scan position
         return true;
     }
     bool setvq() {
@@ -511,13 +576,20 @@ private:
         return true;
     }
     bool csc() {
-        while (ipu.st.count < (ipu.cmd & 0x7FFu)) {
+        const u32 mbc = ipu.cmd & 0x7FFu;
+        const int dump_idx = dump_csc_begin(mbc, s);
+        while (ipu.st.count < mbc) {
             u8 raw[384];
-            if (!read_bytes(raw, 384)) return rollback();
+            if (!read_bytes(raw, 384)) { dump_csc_abort(dump_idx); return rollback(); }
+            if (dump_idx) dump_csc_mb(dump_idx, ipu.st.count, raw);
+            const size_t out0 = s.ipu.out.size();
             emit_rgb(raw);
+            if (dump_idx)
+                dump_csc_out_mb(dump_idx, ipu.st.count, s.ipu.out.data() + out0, s.ipu.out.size() - out0);
             ipu.st.count++;
             commit();
         }
+        if (dump_idx) dump_csc_end(dump_idx);
         return true;
     }
     bool pack() {
@@ -562,19 +634,29 @@ private:
         u8 out[1024];
         for (int y = 0; y < 16; y++)
             for (int x = 0; x < 16; x++) {
-                // ITU-R BT.601 studio range, 8 fraction bits.
-                const int luma = 298 * (raw[y * 16 + x] - 16);
+                // The hardware's fixed-point BT.601 studio-swing conversion.
+                const int yy = raw[y * 16 + x];
                 const int cb = raw[256 + (y >> 1) * 8 + (x >> 1)] - 128;
                 const int cr = raw[320 + (y >> 1) * 8 + (x >> 1)] - 128;
-                const int r = std::clamp((luma + 409 * cr + 128) >> 8, 0, 255);
-                const int g = std::clamp((luma - 100 * cb - 208 * cr + 128) >> 8, 0, 255);
-                const int b = std::clamp((luma + 516 * cb + 128) >> 8, 0, 255);
-                const int top = std::max(r, std::max(g, b));
+                const int lum = (0x95 * std::max(0, yy - 16)) >> 6;
+                const int rcr = (0xcc * cr) >> 6;
+                const int gcr = (-0x68 * cr) >> 6;
+                const int gcb = (-0x32 * cb) >> 6;
+                const int bcb = (0x102 * cb) >> 6;
+                const int r = std::clamp((lum + rcr + 1) >> 1, 0, 255);
+                const int g = std::clamp((lum + gcr + gcb + 1) >> 1, 0, 255);
+                const int b = std::clamp((lum + bcb + 1) >> 1, 0, 255);
                 u8* p = out + (y * 16 + x) * 4;
-                p[0] = (u8)r ^ sign;
-                p[1] = (u8)g ^ sign;
-                p[2] = (u8)b ^ sign;
-                p[3] = top < th0 ? 0x00 : (top < th1 ? 0x40 : 0x80);
+                p[0] = (u8)r;
+                p[1] = (u8)g;
+                p[2] = (u8)b;
+                p[3] = 0x80;
+                if (th0 > 0 && r < th0 && g < th0 && b < th0) {
+                    p[0] = p[1] = p[2] = p[3] = 0;
+                } else if (th1 > 0 && r < th1 && g < th1 && b < th1) {
+                    p[3] = 0x40;
+                }
+                if (sign) { p[0] ^= 0x80; p[1] ^= 0x80; p[2] ^= 0x80; }
             }
         if (ipu.cmd & (1u << 27)) emit_rgb16(out);
         else s.ipu_out_append(out, sizeof(out));
@@ -675,6 +757,28 @@ void System::ipu_write(u32 off, u32 v) {
     if (ipu.busy) {
         logf("[ipu] command %08x written while busy with %08x\n", v, ipu.cmd);
         return;
+    }
+    {
+        static int dbg_cnt[16] = {};
+        static int dbg_tot = 0, dbg_last_log = 0;
+        dbg_tot++;
+        const int t = (int)(v >> 28);
+        if (t == 2 || t == 1 || t == 7 || t == 8) {
+            if (dbg_cnt[t] == 0 || (dbg_cnt[t] >= 4 && dbg_cnt[t] < 10)) {
+                std::fprintf(stderr, "[dbgipu] #%d type=%x cmd=%08x ctrl=%08x in_qw=%u pos=%u out=%u n=%d\n",
+                             dbg_tot, t, v, ipu.ctrl, (u32)(ipu.in.size() / 16), (u32)ipu.pos,
+                             (u32)(ipu.out.size() - ipu.out_pos), dbg_cnt[t]);
+                if (dbg_cnt[t] == 0 || dbg_cnt[t] == 4) {
+                    const u32 avail = (u32)std::min<size_t>(ipu.in.size(), ipu.pos / 8 + 16);
+                    std::fprintf(stderr, "[dbgipu]   bits:");
+                    for (size_t i = ipu.pos / 8; i < avail && i < ipu.pos / 8 + 16; i++)
+                        std::fprintf(stderr, " %02x", ipu.in[i]);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+            dbg_cnt[t]++;
+        }
+        (void)dbg_last_log;
     }
     ipu.cmd = v;
     ipu.ctrl &= ~0xC000u;  // ECD / SCD

@@ -1,5 +1,15 @@
 #include "bus.h"
 #include "system.h"
+#include <cstdio>
+
+u32 g_dbg_pc = 0, g_watch_lo = 1, g_watch_hi = 0;
+int g_watch_budget = 0;
+void dbg_write_hook(u32 a, u64 v, int size, bool wide) {
+    static u32 last_pc = 0;
+    std::fprintf(stderr, "[watch] pc=%08x a=%08x v=%016llx size=%d%s\n", g_dbg_pc, a & 0x01FFFFFFu,
+                 (unsigned long long)(wide ? v : v), size, wide ? " (128)" : "");
+    if (--g_watch_budget <= 0) g_watch_budget = 0;
+}
 
 u8* Bus::host_ptr(u32 addr, u32 len) {
     if (in_ram(addr) && (addr & 0x01FFFFFFu) + len <= kRamSize) return ram_ptr(ram, addr);
@@ -65,6 +75,7 @@ void Bus::read128(u32 a, u64& lo, u64& hi) {
 }
 
 void Bus::write128(u32 a, u64 lo, u64 hi) {
+    if (g_watch_budget && (u32)((a & 0x01FFFFFFu) - g_watch_lo) < (u32)(g_watch_hi - g_watch_lo)) dbg_write_hook(a, lo, 16, true);
     if (in_ram(a) && (a & 0x01FFFFFFu) + 16 <= kRamSize) {
         u8* p = ram_ptr(ram, a);
         wr64(p, lo); wr64(p + 8, hi);

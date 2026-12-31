@@ -222,16 +222,25 @@ make -j4
 ```bat
 build_pc\manta.exe --elf app.elf --no-window --log run.log --stats
 build_pc\manta.exe --dir D:\extracted_disc --no-window --frames 60 --screenshot frame.bmp
+build_pc\manta.exe --extracted D:\extracted_disc --no-window --frames 60 --screenshot frame.bmp
+build_pc\manta.exe --iso D:\extracted_disc --no-window --frames 60 --screenshot frame.bmp
 build_pc\manta.exe --iso game.iso --no-window --log run.log -- guest_arg1 guest_arg2
 build_pc\manta.exe --iso dump.bin --no-window --log run.log --stats
 ```
+
+**Распакованный образ** — это папка с `SYSTEM.CNF` (и остальными файлами диска) в корне.
+Её можно передать через `--dir`, `--extracted`/`--unpacked` или даже через `--iso` — если путь
+указывает на папку, запускается файловая ФС распакованного диска. Имена файлов ищутся без учёта
+регистра, поддерживаются префикс `cdrom0:`/`;1` и обычные/диапазонные чтения (`file_loader` и
+`file_range_loader`), поэтому паки и большие файлы читаются без загрузки целиком.
 
 `--iso` принимает образ ISO9660/UDF в любом из поддерживаемых форматов: обычный 2048-байтовый
 `.iso` или raw 2352-байтовый дамп (Mode 1 / Mode 2 Form 1) с любым расширением. Ход определения
 раскладки, найденные тома и результаты чтения файлов пишутся в `--log` строками `[iso] ...`;
 при ошибке загрузки причина дублируется в stderr.
 
-Опции: `--elf <file>`, `--iso <file>`, `--dir <folder>`, `--no-window` (headless),
+Опции: `--elf <file>`, `--iso <file|dir>`, `--dir <folder>` (`--extracted`/`--unpacked`),
+`--no-window` (headless),
 `--frames N` (остановиться после N VBlank), `--screenshot FILE` (BMP последнего кадра),
 `--log FILE`, `--stats`, `--config FILE` (файл настроек, по умолчанию `manta.ini` рядом с
 программой), `--fullscreen`, `--scale N` (масштаб окна), `--trace`, `--jit-size N`
@@ -257,6 +266,10 @@ Enter — Start, Backspace — Select, WASD — левый стик, IJKL — п
 /manta/games/<образ>.iso|.img|.bin      — образ диска ISO9660/UDF (2048 или raw 2352)
 /manta/games/<папка>/SYSTEM.CNF         — распакованный диск
 ```
+
+Распакованный образ можно положить и «обёрткой»: `/manta/games/<папка>/<вложенная>/SYSTEM.CNF` —
+меню найдёт его и покажет как `DIR`. Имена файлов внутри папки сравниваются без учёта регистра,
+чтение больших файлов идёт диапазонами без загрузки файла целиком в память.
 
 Папка `/manta/games/` создаётся автоматически при первом запуске. После каждого запуска
 пишется `/manta/manta.log`; в нём же сохраняются диагностические строки `[iso] ...` о

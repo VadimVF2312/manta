@@ -307,6 +307,12 @@ Surface trx_src_surface(const Gs& g) {
 // Host -> VRAM. Pixels form one continuous stream, so CT24 pixels may straddle quadwords.
 void trx_feed_qword(System& s, u64 q) {
     Gs& g = s.gs;
+    static int dbg_feed = 0;
+    if (dbg_feed < 3) {
+        dbg_feed++;
+        std::fprintf(stderr, "[dbgtrx] feed q=%016llx active=%d dir=%u px=%u py=%u w=%u h=%u\n",
+                     (unsigned long long)q, g.trx_active ? 1 : 0, (u32)g.trxdir, g.trx_px, g.trx_py, g.trx_w, g.trx_h);
+    }
     const Surface d = trx_dest_surface(g);
     const u32 bits = d.fmt->bits;
     const u32 mask = bits == 32 ? 0xFFFFFFFFu : (1u << bits) - 1u;
@@ -584,6 +590,12 @@ void shade_pixel(System& s, const Pipeline& p, const Fragment& f) {
             vv = (int)floorf(std::clamp(f.t * invq * p.th + 1.0f / 256.0f, -1e6f, 1e6f));
         }
         const u32 tex = p.tex.fetch(s, uu, vv);
+        static int dbg_tex = 0;
+        if (dbg_tex < 12) {
+            dbg_tex++;
+            std::fprintf(stderr, "[dbgtex] attr=%03x f=(%d,%d) uu=%d vv=%d s=%f t=%f q=%f tex=%08x tex0=%016llx\n",
+                         attr, f.x, f.y, uu, vv, f.s, f.t, f.q, tex, (unsigned long long)gs.tex0[0]);
+        }
         const s32 tr = (s32)(tex & 0xFFu), tg = (s32)((tex >> 8) & 0xFFu), tb = (s32)((tex >> 16) & 0xFFu);
         const s32 ta = (s32)(tex >> 24);
         const u32 tfx = p.tfx;
@@ -801,13 +813,28 @@ void raster_triangle(System& s, const Gs::Vertex& a, const Gs::Vertex& b0, const
 // Primitive rasterization
 // ---------------------------------------------------------------------------------------------
 
+static int g_dbg_draws = 0;
+static void dbg_draw(const char* kind, const System& s, const Gs::Vertex& a, const Gs::Vertex& b, const Gs::Vertex& c) {
+    if (g_dbg_draws >= 24) return;
+    g_dbg_draws++;
+    const Gs& g = s.gs;
+    std::fprintf(stderr, "[dbgdraw] %s prim=%03llx attr=%03x frame0=%016llx scissor0=%016llx test0=%016llx n=%d a=(%d,%d,z=%x,c=%08x) b=(%d,%d) c=(%d,%d) vtx=%d tex0=%016llx tex1=%016llx\n",
+                 kind, (unsigned long long)g.prim, (unsigned)s.gs_prim_attr(),
+                 (unsigned long long)g.frame[0], (unsigned long long)g.scissor[0],
+                 (unsigned long long)g.test[0], g_dbg_draws,
+                 a.x, a.y, a.z, a.color, b.x, b.y, c.x, c.y, g.vtx_count,
+                 (unsigned long long)g.tex0[0], (unsigned long long)g.tex1[0]);
+}
+
 void System::gs_draw_triangle(const Gs::Vertex& a, const Gs::Vertex& b, const Gs::Vertex& c) {
     gs_prims++;
+    dbg_draw("tri", *this, a, b, c);
     raster_triangle(*this, a, b, c);
 }
 
 void System::gs_draw_sprite(const Gs::Vertex& a, const Gs::Vertex& b) {
     gs_prims++;
+    dbg_draw("spr", *this, a, b, a);
     if (a.x == b.x || a.y == b.y) return;
     const Scissor sc = scissor_of(*this);
     const int minx = std::max(sc.x0, ceil4(std::min(a.x, b.x)));
@@ -845,6 +872,7 @@ void System::gs_draw_sprite(const Gs::Vertex& a, const Gs::Vertex& b) {
 
 void System::gs_draw_line(const Gs::Vertex& a, const Gs::Vertex& b) {
     gs_prims++;
+    dbg_draw("line", *this, a, b, a);
     const bool gouraud = (gs_prim_attr() & 0x08u) != 0;
     const int span = std::max(std::abs(b.x - a.x), std::abs(b.y - a.y));
     const int steps = std::min((span + 15) >> 4, 4096);
@@ -874,6 +902,7 @@ void System::gs_draw_line(const Gs::Vertex& a, const Gs::Vertex& b) {
 
 void System::gs_draw_point(const Gs::Vertex& a) {
     gs_prims++;
+    dbg_draw("pt", *this, a, a, a);
     const Pipeline pipe(*this);
     Fragment f;
     f.x = (a.x + 8) >> 4;
@@ -1035,8 +1064,8 @@ void System::gs_write_reg(u32 idx, u64 data) {
         case 0x02:  // ST
             g.st = data;
             break;
-        case 0x03:  // UV
-            g.uv = data & 0x00003FFF00003FFFull;
+        case 0x03:  // UV: guest register layout U bits 0-15, V bits 16-31
+            g.uv = data & 0x3FFF3FFFull;
             break;
         case 0x04:  // XYZF2
         case 0x05:  // XYZ2
@@ -1071,7 +1100,7 @@ void System::gs_write_reg(u32 idx, u64 data) {
             v.b = (v.color >> 16) & 0xFFu;
             v.a = (v.color >> 24) & 0xFFu;
             v.u = (u32)(g.uv & 0x3FFFu);
-            v.v = (u32)((g.uv >> 32) & 0x3FFFu);
+            v.v = (u32)((g.uv >> 16) & 0x3FFFu);
             v.s = bits_to_float((u32)(g.st & 0xFFFFFFFFull));
             v.t = bits_to_float((u32)(g.st >> 32));
             v.q = bits_to_float((u32)(g.rgbaq >> 32));
@@ -1083,7 +1112,10 @@ void System::gs_write_reg(u32 idx, u64 data) {
             else g.xyz3 = data;
             break;
         }
-        case 0x06: g.tex0[0] = data; clut_load(*this, data); break;
+        case 0x06: g.tex0[0] = data; clut_load(*this, data); {
+            static int dbg_t0 = 0;
+            if (dbg_t0 < 6) { dbg_t0++; std::fprintf(stderr, "[dbgreg] TEX0_0=%016llx\n", (unsigned long long)data); }
+        } break;
         case 0x07: g.tex0[1] = data; clut_load(*this, data); break;
         case 0x08: g.clamp[0] = data; break;
         case 0x09: g.clamp[1] = data; break;
@@ -1127,7 +1159,10 @@ void System::gs_write_reg(u32 idx, u64 data) {
         case 0x49: g.pabe = data & 1ull; break;
         case 0x4A: g.fba[0] = data & 1ull; break;
         case 0x4B: g.fba[1] = data & 1ull; break;
-        case 0x4C: g.frame[0] = data; break;
+        case 0x4C: g.frame[0] = data; {
+            static int dbg_f0 = 0;
+            if (dbg_f0 < 12) { dbg_f0++; std::fprintf(stderr, "[dbgreg] FRAME0=%016llx\n", (unsigned long long)data); }
+        } break;
         case 0x4D: g.frame[1] = data; break;
         case 0x4E: g.zbuf[0] = data; break;
         case 0x4F: g.zbuf[1] = data; break;
@@ -1136,6 +1171,13 @@ void System::gs_write_reg(u32 idx, u64 data) {
         case 0x52: g.trxreg = data; break;
         case 0x53: {  // TRXDIR
             u32 dir = (u32)(data & 3ull);
+            static u64 last_bb = ~0ull, last_reg = ~0ull; static u32 last_dir = ~0u; static int dbg_trx = 0;
+            if ((g.bitbltbuf != last_bb || g.trxreg != last_reg || dir != last_dir) && dbg_trx < 60) {
+                dbg_trx++; last_bb = g.bitbltbuf; last_reg = g.trxreg; last_dir = dir;
+                std::fprintf(stderr, "[dbgtrx] TRXDIR=%u bitbltbuf=%016llx trxpos=%016llx trxreg=%016llx\n",
+                             dir, (unsigned long long)g.bitbltbuf, (unsigned long long)g.trxpos,
+                             (unsigned long long)g.trxreg);
+            }
             g.trxdir = dir;
             if (dir == 0) {
                 trx_start_gif2vram(*this);

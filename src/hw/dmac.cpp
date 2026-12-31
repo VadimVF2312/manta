@@ -53,16 +53,14 @@ struct DmaContext {
     bool is_spr() const { return ch == 8 || ch == 9; }
     bool reverse_dir() const { return (c.chcr & CHCR_DIR) == 0; }
 
-    // TTE (Tag Transfer Enable): the upper 64 bits of a chain-mode DMA tag are
-    // sent to the peripheral as data before the tag's QWC payload. VIF1 chains
-    // use this to deliver a VIFcode pair (e.g. FLUSH + DIRECT) alongside the
-    // following packet data.
+    // TTE (Tag Transfer Enable): on VIF0/VIF1 the upper 64 bits of a chain-mode DMA tag are
+    // fed to the VIF as VIFcode words before the tag's QWC payload. GIF DMA ignores TTE on
+    // real hardware (games like Splinter Cell run GIF chains with TTE=1 and an empty upper
+    // tag word; injecting that word desynchronises the GIFtag stream).
     void transfer_tag_hi(u64 tag_hi) {
         if (ch == 0 || ch == 1) {
             s.vif_push32(ch, (u32)tag_hi);
             s.vif_push32(ch, (u32)(tag_hi >> 32));
-        } else if (ch == 2) {
-            s.gif_push_qword(tag_hi);
         }
     }
 
@@ -132,6 +130,11 @@ struct DmaContext {
     int process_tag(u32& madr, u32& tadr, u32& qwc_out, u64 tag_lo, u64 tag_hi) {
         u32 qwc = (u32)(tag_lo & 0xFFFF);
         u32 id = (u32)((tag_lo >> 28) & 7);
+        {
+            auto& d = s.dma_dbg[s.dma_dbg_seq++ & 31];
+            d.ch = (u32)ch; d.tadr = tadr; d.madr = madr; d.qwc = qwc; d.id = id;
+            d.lo = tag_lo; d.hi = tag_hi;
+        }
         bool irq = ((tag_lo >> 31) & 1) != 0;
         // The high dword of the DMAtag is the byte address (bit 31 selects scratchpad);
         // the following 64 bits (tag_hi) are only consumed as data when TTE is enabled.
@@ -276,6 +279,12 @@ void System::dmac_run_channel(int ch) {
             dma_read(*this, tadr, tag_lo, tag_hi);
             u32 qwc = 0;
             bool end = ctx.process_tag(madr, tadr, qwc, tag_lo, tag_hi) != 0;
+            static int dbg_c2 = 0;
+            if (ch == 2 && dbg_c2 < 48) {
+                dbg_c2++;
+                std::fprintf(stderr, "[dbgdma2] tadr=%08x madr=%08x qwc=%x tag=%016llx %016llx\n",
+                             tadr, madr, qwc, (unsigned long long)tag_lo, (unsigned long long)tag_hi);
+            }
             if (c.chcr & CHCR_TTE) ctx.transfer_tag_hi(tag_hi);
             ctx.transfer_data(madr, qwc);
             madr += qwc * 16;

@@ -82,6 +82,9 @@ int main(int argc, char** argv) {
     sys.file_range_loader = [&iso](const std::string& p, u64 off, u64 size, std::vector<u8>& out) {
         return iso.load_file_range(p, off, size, out);
     };
+    sys.file_size_loader = [&iso](const std::string& p, u64& out) {
+        return iso.file_size(p, out);
+    };
     u32 entry = 0, gp = 0;
     if (!elf_load_image(sys, data.data(), data.size(), entry, gp)) { std::printf("elf failed\n%s", sys.log.c_str()); return 1; }
     std::vector<std::string> args;
@@ -91,6 +94,64 @@ int main(int argc, char** argv) {
     ee_jit_init(16u << 20);
     std::printf("entry=%08x gp=%08x\n", entry, gp);
     std::printf("%s\n", sys.log.c_str());
+    if (argc > 4 && std::string(argv[3]) == "state") {
+        long n = atol(argv[2]);
+        parse_pad_script();
+        for (long s = 0; s < n && !sys.exit_requested && !sys.halt_cpu; s++) {
+            apply_pad_script(sys);
+            sys.run_slice();
+        }
+        std::printf("state slices=%ld frame=%llu thr=%u pc=%08x ra=%08x sp=%08x in_irq=%d idle=%d\n",
+                    n, (unsigned long long)sys.gs.frame_count, sys.current_thread, sys.cpu.pc,
+                    gpr32(sys.cpu, 31), gpr32(sys.cpu, 29), sys.in_irq ? 1 : 0, sys.idle ? 1 : 0);
+        std::printf("gif stat=%08x ctrl=%08x mode=%08x in_packet=%d have_tag_lo=%d have_data_lo=%d nloop=%u nreg=%u flg=%u loop_left=%u reg_pos=%d trace_seq=%u\n",
+                    sys.gif.stat, sys.gif.ctrl, sys.gif.mode, sys.gif.in_packet ? 1 : 0,
+                    sys.gif.have_tag_lo ? 1 : 0, sys.gif.have_data_lo ? 1 : 0,
+                    sys.gif.nloop, sys.gif.nreg, sys.gif.flg, sys.gif.loop_left, sys.gif.reg_pos,
+                    sys.gif.trace_seq);
+        for (int i = 0; i < 8; i++) {
+            auto& t = sys.gif.trace[(sys.gif.trace_seq + i) & 7];
+            if (!t.lo && !t.hi) continue;
+            std::printf("  gif trace[%u]: lo=%016llx hi=%016llx qwords=%u finished=%d\n",
+                        (sys.gif.trace_seq + i) & 7, (unsigned long long)t.lo,
+                        (unsigned long long)t.hi, t.qwords, t.finished ? 1 : 0);
+        }
+        for (int v = 0; v < 2; v++) {
+            auto& f = sys.vif[v];
+            std::printf("vif%d stat=%08x err=%08x mark=%08x cycle=%08x mode=%08x num=%08x code=%08x itops=%08x itop=%08x state=%u data_left=%u cmd=%08x\n",
+                        v, f.stat, f.err, f.mark, f.cycle, f.mode, f.num, f.code, f.itops, f.itop,
+                        f.state, f.data_left, f.cmd);
+        }
+        for (int ch = 0; ch < 10; ch++) {
+            auto& c = sys.dmac[ch];
+            if (c.chcr || c.madr || c.qwc || c.tadr)
+                std::printf("dmac%d chcr=%08x madr=%08x qwc=%08x tadr=%08x\n", ch, c.chcr, c.madr, c.qwc, c.tadr);
+        }
+        for (auto& t : sys.threads) {
+            std::printf("thread %u status=%u wait=%u/%u prio=%u pc=%08x ra=%08x sp=%08x\n",
+                        t.id, (u32)t.status, (u32)t.wait_type, t.wait_id, (u32)t.priority,
+                        t.ctx.pc, gpr32(t.ctx, 31), gpr32(t.ctx, 29));
+        }
+        std::printf("gs frame=%llu prims=%llu out_w=%d out_h=%d\n", (unsigned long long)sys.gs.frame_count,
+                    (unsigned long long)sys.gs_prims, sys.gs.out_w, sys.gs.out_h);
+        for (int i = 0; i < 32; i++) {
+            auto& d = sys.dma_dbg[(sys.dma_dbg_seq + i) & 31];
+            if (!d.ch && !d.tadr) continue;
+            std::printf("  dmatag[%u] ch=%u tadr=%08x madr=%08x qwc=%x id=%u lo=%016llx hi=%016llx\n",
+                        (sys.dma_dbg_seq + i) & 31, d.ch, d.tadr, d.madr, d.qwc, d.id,
+                        (unsigned long long)d.lo, (unsigned long long)d.hi);
+        }
+        if (sys.gif.in_packet) {
+            u32 base = (sys.dmac[2].tadr & 0x01FFFFFFu);
+            base = (base & ~0xFu) - 0x40;
+            for (u32 a = base; a < base + 0x180; a += 16) {
+                std::printf("  mem %08x: %08x %08x %08x %08x\n", a,
+                            sys.bus.read32(a), sys.bus.read32(a + 4),
+                            sys.bus.read32(a + 8), sys.bus.read32(a + 12));
+            }
+        }
+        return 0;
+    }
     if (argc > 4 && std::string(argv[4]) == "dump") {
         u32 lo = argc > 6 ? (u32)strtoul(argv[5], nullptr, 16) : 0x44fc00u;
         u32 hi = argc > 6 ? (u32)strtoul(argv[6], nullptr, 16) : 0x450080u;
@@ -150,6 +211,59 @@ int main(int argc, char** argv) {
             std::printf("  thr=%u pc=%08x count=%ld\n", rows[i].second.first, rows[i].second.second, rows[i].first);
         return 0;
     }
+    if (argc > 4 && std::string(argv[3]) == "shots") {
+        std::vector<u64> targets;
+        for (int i = 4; i < argc; i++) targets.push_back((u64)atoll(argv[i]));
+        std::sort(targets.begin(), targets.end());
+        long stop_max = atol(argv[2]);
+        parse_pad_script();
+        size_t ti = 0;
+        for (long s = 0; s < stop_max && !sys.exit_requested && !sys.halt_cpu && ti < targets.size(); s++) {
+            apply_pad_script(sys);
+            sys.run_slice();
+            while (ti < targets.size() && sys.gs.frame_count >= targets[ti]) {
+                u64 t = targets[ti++];
+                sys.gs_present();
+                size_t nz = 0, colored = 0;
+                for (u32 px : sys.gs.out) { if (px) nz++; if ((px & 0xFF) || ((px >> 8) & 0xFF)) colored++; }
+                char path[128];
+                std::snprintf(path, sizeof(path), "tests\\research\\shot_%llu.ppm", (unsigned long long)t);
+                if (FILE* pf = std::fopen(path, "wb"); pf && !sys.gs.out.empty()) {
+                    std::fprintf(pf, "P6\n%d %d\n255\n", sys.gs.out_w, sys.gs.out_h);
+                    for (u32 px : sys.gs.out) { u8 rgb[3] = {(u8)(px >> 16), (u8)(px >> 8), (u8)px}; std::fwrite(rgb, 1, 3, pf); }
+                    std::fclose(pf);
+                }
+                std::snprintf(path, sizeof(path), "tests\\research\\vram_%llu.bin", (unsigned long long)t);
+                if (FILE* vf = std::fopen(path, "wb"); vf && sys.gs.vram) {
+                    std::fwrite(sys.gs.vram, 1, kGsVramSize, vf);
+                    std::fclose(vf);
+                }
+                std::printf("shot target=%llu frame=%llu size=%dx%d nonzero=%zu colored=%zu draws=%llu csc=%d ipu_cmd=%llu ipu_ctrl=%08x pc=%08x thr=%u logsize=%zu\n",
+                            (unsigned long long)t, (unsigned long long)sys.gs.frame_count, sys.gs.out_w, sys.gs.out_h,
+                            nz, colored, (unsigned long long)sys.gs_prims, (int)sys.ipu.csc_frames,
+                            (unsigned long long)sys.ipu.commands, sys.ipu.ctrl,
+                            sys.cpu.pc, sys.current_thread, sys.log.size());
+                if (ti == targets.size()) {
+                    std::printf("regs:");
+                    for (int r = 0; r < 32; r++) std::printf(" r%d=%08x", r, gpr32(sys.cpu, r));
+                    std::printf("\n");
+                    u32 spw = gpr32(sys.cpu, 29);
+                    std::printf("stack @%08x:", spw);
+                    for (u32 k = 0; k < 0x80; k += 4) std::printf(" %08x", sys.bus.read32(spw + k));
+                    std::printf("\n");
+                    u32 s1 = gpr32(sys.cpu, 17);
+                    u32 obj = sys.bus.read32(s1 + 0x858);
+                    std::printf("s1=%08x obj858=%08x", s1, obj);
+                    if (obj) {
+                        for (u32 k = 0; k < 0x60; k += 4) std::printf(" [%02x]=%08x", k, sys.bus.read32(obj + k));
+                    }
+                    std::printf("\n");
+                }
+                std::fflush(stdout);
+            }
+        }
+        return 0;
+    }
     if (argc > 4 && std::string(argv[3]) == "stopframe") {
         u64 target = (u64)atoll(argv[4]);
         long stop_max = atol(argv[2]);
@@ -161,11 +275,22 @@ int main(int argc, char** argv) {
         sys.gs_present();
         size_t nz = 0, colored = 0;
         for (u32 px : sys.gs.out) { if (px) nz++; if ((px & 0xFF) || ((px >> 8) & 0xFF)) colored++; }
-        std::printf("stopframe target=%llu frame=%llu shot=%dx%d nonzero=%zu colored=%zu first=%08x last=%08x draws=%llu\n",
+        size_t vnz = 0;
+        if (sys.gs.vram) for (u32 i = 0; i < kGsVramSize / 4; i++) if (((const u32*)sys.gs.vram)[i]) vnz++;
+        std::printf("stopframe target=%llu frame=%llu shot=%dx%d nonzero=%zu colored=%zu first=%08x last=%08x draws=%llu vnz=%zu vram_ok=%d\n",
                     (unsigned long long)target, (unsigned long long)sys.gs.frame_count,
                     sys.gs.out_w, sys.gs.out_h, nz, colored,
                     sys.gs.out.empty() ? 0 : sys.gs.out.front(), sys.gs.out.empty() ? 0 : sys.gs.out.back(),
-                    (unsigned long long)sys.gs_prims);
+                    (unsigned long long)sys.gs_prims, vnz, (const void*)sys.gs.vram == (const void*)sys.vram ? 1 : 0);
+        std::printf("ipu commands=%llu busy=%d in=%zu pos=%zu out=%zu out_pos=%zu cmd=%08x ctrl=%08x\n",
+                    (unsigned long long)sys.ipu.commands, sys.ipu.busy ? 1 : 0, sys.ipu.in.size(), sys.ipu.pos,
+                    sys.ipu.out.size(), sys.ipu.out_pos, sys.ipu.cmd, sys.ipu.ctrl);
+        std::printf("gs disp1=%016llx fb1=%016llx disp2=%016llx fb2=%016llx frame0=%016llx frame1=%016llx pmode=%llx smode2=%llx scissor0=%016llx frame_draw=%08x\n",
+                    (unsigned long long)sys.gs.display1, (unsigned long long)sys.gs.dispfb1,
+                    (unsigned long long)sys.gs.display2, (unsigned long long)sys.gs.dispfb2,
+                    (unsigned long long)sys.gs.frame[0], (unsigned long long)sys.gs.frame[1],
+                    (unsigned long long)sys.gs.pmode, (unsigned long long)sys.gs.smode2,
+                    (unsigned long long)sys.gs.scissor[0], sys.gs.draw_fb);
         if (FILE* pf = std::fopen("tests\\shot.ppm", "wb"); pf && !sys.gs.out.empty()) {
             std::fprintf(pf, "P6\n%d %d\n255\n", sys.gs.out_w, sys.gs.out_h);
             for (u32 px : sys.gs.out) { u8 rgb[3] = {(u8)(px >> 16), (u8)(px >> 8), (u8)px}; std::fwrite(rgb, 1, 3, pf); }
@@ -445,7 +570,7 @@ int main(int argc, char** argv) {
             slices++;
         }
         std::printf("--- irqtrace: slices=%d in_irq=%d saved=%u pc=%08x ---\n",
-                    slices, sys.in_irq ? 1 : 0, (u32)sys.irq_saved.size(), sys.cpu.pc);
+                    slices, sys.in_irq ? 1 : 0, (u32)sys.irq_frames.size(), sys.cpu.pc);
         sys.trace_limit = 0;
         for (int i = 0; i < max_insns && !sys.exit_requested && !sys.halt_cpu; i++) {
             u32 pc = sys.cpu.pc;
@@ -453,7 +578,7 @@ int main(int argc, char** argv) {
             std::printf("I %d pc=%08x insn=%08x ra=%08x sp=%08x v0=%08x v1=%08x a0=%08x a1=%08x a2=%08x t9=%08x irq=%d saved=%u stop=%x\n",
                         i, pc, insn, gpr32(sys.cpu, 31), gpr32(sys.cpu, 29), gpr32(sys.cpu, 2),
                         gpr32(sys.cpu, 3), gpr32(sys.cpu, 4), gpr32(sys.cpu, 5), gpr32(sys.cpu, 6),
-                        gpr32(sys.cpu, 25), sys.in_irq ? 1 : 0, (u32)sys.irq_saved.size(), sys.cpu.stop);
+                        gpr32(sys.cpu, 25), sys.in_irq ? 1 : 0, (u32)sys.irq_frames.size(), sys.cpu.stop);
             ee_step(sys.cpu);
             if (sys.exit_requested || sys.halt_cpu) break;
             if (sys.cpu.stop) {
@@ -462,7 +587,7 @@ int main(int argc, char** argv) {
             }
         }
         std::printf("irqtrace end: in_irq=%d saved=%u pc=%08x ra=%08x sp=%08x\n",
-                    sys.in_irq ? 1 : 0, (u32)sys.irq_saved.size(), sys.cpu.pc, gpr32(sys.cpu, 31), gpr32(sys.cpu, 29));
+                    sys.in_irq ? 1 : 0, (u32)sys.irq_frames.size(), sys.cpu.pc, gpr32(sys.cpu, 31), gpr32(sys.cpu, 29));
         return 0;
     }
     if (argc > 3 && std::string(argv[3]) == "step") {
@@ -494,7 +619,7 @@ int main(int argc, char** argv) {
                 std::printf("slice=%ld frame=%llu pc=%08x insn=%08x ra=%08x v0=%08x stop=%x idle=%d irq=%d saved=%u thr=%u i_stat=%08x i_mask=%08x d_stat=%08x dma=%llu prims=%llu insns=%llu\n",
                     s, (unsigned long long)sys.gs.frame_count, sys.cpu.pc, sys.bus.read32(sys.cpu.pc),
                     gpr32(sys.cpu, 31), gpr32(sys.cpu, 2),
-                    sys.cpu.stop, sys.idle ? 1 : 0, sys.in_irq ? 1 : 0, (u32)sys.irq_saved.size(), sys.current_thread, sys.i_stat, sys.i_mask, sys.d_stat,
+                    sys.cpu.stop, sys.idle ? 1 : 0, sys.in_irq ? 1 : 0, (u32)sys.irq_frames.size(), sys.current_thread, sys.i_stat, sys.i_mask, sys.d_stat,
                     (unsigned long long)sys.dma_transfers, (unsigned long long)sys.gs_prims,
                     (unsigned long long)sys.insns_run);
                 std::fflush(stdout);

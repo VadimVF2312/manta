@@ -548,6 +548,7 @@ static void exec_one(EeCpu& c, u32 insn, u32 cur, Flow& f) {
 
 void ee_step(EeCpu& c) {
     u32 cur = c.pc;
+    g_dbg_pc = cur;
     if (c.sys->pc_hook) c.sys->pc_hook(c, cur);
     u32 insn = c.sys->bus.read32(cur);
     ee_exec(c, insn, cur);

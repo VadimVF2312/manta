@@ -24,6 +24,7 @@
 #include "../src/system.h"
 #include "../src/loader/elf.h"
 #include "../src/loader/iso.h"
+#include "../src/loader/dir_disc.h"
 #include "../src/ee/cpu.h"
 #include "../src/version.h"
 #include "../src/frontend.h"
@@ -240,50 +241,6 @@ std::string trim(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-// Directory-backed "disc" (extracted ISO) on the SD card.
-struct DirDisc {
-    std::string root;
-    bool read(const std::string& rel, std::vector<u8>& out) const {
-        std::string p = rel;
-        for (auto& c : p) if (c == '\\') c = '/';
-        size_t colon = p.find(':');
-        if (colon != std::string::npos && colon < 16) p = p.substr(colon + 1);
-        while (!p.empty() && p.front() == '/') p.erase(p.begin());
-        size_t semi = p.find(';');
-        if (semi != std::string::npos) p.resize(semi);
-        if (read_file(root + "/" + p, out)) return true;
-        if (read_file(root + "/" + upper(p), out)) return true;
-        std::string lo = p;
-        for (auto& c : lo) c = (char)std::tolower((unsigned char)c);
-        return read_file(root + "/" + lo, out);
-    }
-    std::string boot_path() const {
-        std::vector<u8> cnf;
-        if (!read("SYSTEM.CNF", cnf)) return {};
-        std::string text((const char*)cnf.data(), cnf.size());
-        size_t pos = 0;
-        while (pos < text.size()) {
-            size_t nl = text.find('\n', pos);
-            std::string line = trim(text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos));
-            pos = (nl == std::string::npos) ? text.size() : nl + 1;
-            size_t eq = line.find('=');
-            if (eq == std::string::npos) continue;
-            std::string key = upper(trim(line.substr(0, eq)));
-            if (key == "BOOT2" || key == "BOOT") {
-                std::string val = trim(line.substr(eq + 1));
-                for (auto& c : val) if (c == '\\') c = '/';
-                size_t colon = val.find(':');
-                if (colon != std::string::npos && colon < 16) val = val.substr(colon + 1);
-                while (!val.empty() && val.front() == '/') val.erase(val.begin());
-                size_t semi = val.find(';');
-                if (semi != std::string::npos) val.resize(semi);
-                return val;
-            }
-        }
-        return {};
-    }
-};
-
 bool sd_available() {
     DIR* d = opendir("sdmc:/");
     if (!d) return false;
@@ -302,11 +259,27 @@ void scan_games(std::vector<GameEntry>& out) {
         struct stat st;
         if (stat(p.c_str(), &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            struct stat cs;
-            std::string cnf = p + "/SYSTEM.CNF";
-            if (stat(cnf.c_str(), &cs) == 0 && S_ISREG(cs.st_mode)) {
+            DirDisc dd;
+            dd.root = p;
+            if (dd.exists("SYSTEM.CNF")) {
                 out.push_back({n + "/", p, GameKind::kDir});
+                continue;
             }
+            // Some archives unpack into <game>/<disc>/SYSTEM.CNF; accept one wrapper level.
+            DIR* sub = opendir(p.c_str());
+            if (!sub) continue;
+            while (struct dirent* se = readdir(sub)) {
+                std::string sn = se->d_name;
+                if (sn.empty() || sn == "." || sn == "..") continue;
+                std::string sp = p + "/" + sn;
+                struct stat ss;
+                if (stat(sp.c_str(), &ss) != 0 || !S_ISDIR(ss.st_mode)) continue;
+                DirDisc nested;
+                nested.root = sp;
+                if (nested.exists("SYSTEM.CNF"))
+                    out.push_back({n + "/" + sn + "/", sp, GameKind::kDir});
+            }
+            closedir(sub);
         } else if (ends_with_ci(n, ".elf")) {
             out.push_back({n, p, GameKind::kElf});
         } else if (ends_with_ci(n, ".iso") || ends_with_ci(n, ".img") || ends_with_ci(n, ".bin")) {
@@ -460,6 +433,9 @@ void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb
         sys.file_range_loader = [&iso](const std::string& p, u64 off, u64 size, std::vector<u8>& out) {
             return iso.load_file_range(p, off, size, out);
         };
+        sys.file_size_loader = [&iso](const std::string& p, u64& out) {
+            return iso.file_size(p, out);
+        };
     } else if (game.kind == GameKind::kDir) {
         dir.root = game.path;
         std::string boot = dir.boot_path();
@@ -467,6 +443,12 @@ void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb
         if (!dir.read(boot, elf_data)) { fail("cannot load " + boot); return; }
         argv0 = boot;
         sys.file_loader = [&dir](const std::string& p, std::vector<u8>& out) { return dir.read(p, out); };
+        sys.file_range_loader = [&dir](const std::string& p, u64 off, u64 size, std::vector<u8>& out) {
+            return dir.read_range(p, off, size, out);
+        };
+        sys.file_size_loader = [&dir](const std::string& p, u64& out) {
+            return dir.file_size(p, out);
+        };
     } else {
         if (!read_file(game.path, elf_data)) { fail("cannot read " + game.path); return; }
         argv0 = game.name;

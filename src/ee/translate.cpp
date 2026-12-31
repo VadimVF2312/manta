@@ -805,6 +805,18 @@ extern "C" void* ee_jit_next(EeCpu* c, u32 pc, u32 cost) {
         c->slice_left -= cost;
     }
     c->pc = pc;
+    if (c->sys && c->sys->intc_delay) {
+        if (cost >= c->sys->intc_delay) {
+            c->sys->intc_delay = 0;
+            c->sys->check_irq(*c);
+            if (c->sys->in_irq) {
+                c->slice_left = 0;
+                return nullptr;
+            }
+        } else {
+            c->sys->intc_delay -= cost;
+        }
+    }
     u32 off;
     if (!hash_lookup(pc, off)) return nullptr;
     return g_jit.rx + off;

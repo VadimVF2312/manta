@@ -72,6 +72,10 @@ struct Gif {
     u64 data_first = 0;         // assembled PACKED quadword high/low halves
     u32 fifo_words[4]{};
     u32 fifo_n = 0;
+    // Diagnostic ring of the most recent GIFtags (used by the diag harness).
+    struct TagTrace { u64 lo = 0, hi = 0; u32 qwords = 0; bool finished = false; };
+    TagTrace trace[8]{};
+    u32 trace_seq = 0;
 };
 
 struct Ipu {
@@ -91,6 +95,7 @@ struct Ipu {
     } st, saved;
     size_t saved_pos = 0;
     u64 commands = 0;
+    u64 csc_frames = 0;  // temporary diagnostic counter
 };
 
 struct Gs {
@@ -206,6 +211,53 @@ struct Sif {
     // An IOP reset command was received; the synthetic IOP finishes booting on the next
     // SMFLAG poll (the EE polls SMFLAG BOOTEND via SifIopSync right after SifIopReset).
     bool iop_reset_pending = false;
+    // Four-character IOP kernel version returned by LOADFILE RPC 0xFF ("2800" for
+    // IOPRP280.IMG, "2420" for IOPRP242.IMG). Games compare this to detect reboots.
+    char iop_version[5] = {'2', '8', '0', '0', 0};
+    // Synthetic module IDs handed out by LOADFILE module-load RPCs (real IOP IDs are > 0).
+    u32 next_module_id = 1;
+    // Extended FILEIO (SID 0x80000001) async client used by some games. RPC 0xFF sends
+    // the EE address of a completion block (the version handshake still returns the IOP
+    // version in the RPC reply). Operations reply non-zero and later complete through a
+    // SIF command (CID 0x80000011) after the completion block has been filled in EE RAM.
+    u32 fileio_completion = 0;
+    struct FileIoFd {
+        bool used = false;
+        std::string path;
+        u64 pos = 0;
+        u64 size = 0;
+        u32 flags = 0;
+    };
+    std::vector<FileIoFd> fileio_fds;
+    struct PendingFileIo {
+        u32 block_addr = 0;
+        u32 data_dest = 0;
+        std::vector<u8> data;
+        std::vector<u8> block;
+        int delay = 2;
+    };
+    std::vector<PendingFileIo> fileio_pending;
+    // Synthetic DARE_RE.IRX (SID 0x12345678): Ubisoft's combined DI archive loader and
+    // sound RPC server. The DI archive index is parsed from the .IMG through the host
+    // file loaders; read requests copy archive ranges straight into EE RAM.
+    struct DareEntry {
+        std::string path;       // normalized: uppercase, '\' separators, no leading '\'
+        u32 flag = 0, type = 0;
+        u32 zipped = 0, unzipped = 0;
+        u64 offset = 0;
+        u32 handle = 0;         // 0x400 | entry index
+    };
+    struct DareState {
+        bool loaded = false;
+        std::string image_path; // normalized disc path used with the file loaders
+        u32 image_handle = 0;
+        std::vector<DareEntry> entries;
+        u32 next_req = 1;
+        u32 verbose = 0;
+        u32 poll_logs = 0;
+        u32 cancel_logs = 0;
+        u32 misc_logs = 0;
+    } dare;
 };
 
 // Synthetic PADMAN/XPADMAN state. Each opened port/slot owns a 256-byte double buffer in
@@ -259,10 +311,20 @@ struct IntcHandler {
     u32 cause = 0;
     u32 fn = 0;
     u32 arg = 0;
+    u32 gp = 0;             // GP captured when the handler was registered
     u32 flag = 0;
     bool used = false;
     bool dmac = false;
     bool enabled = true;
+};
+
+// One active interrupt dispatch. `saved` is the interrupted context, restored once
+// the handler chain for this cause returns. `last_handler_id` anchors the next chain link.
+struct IrqFrame {
+    EeCpu saved;
+    bool dmac = false;
+    u32 cause = 0;
+    u32 last_handler_id = 0;
 };
 
 // Kernel options (Config / OSD config)
@@ -323,12 +385,13 @@ struct System {
     std::function<bool(const std::string&, std::vector<u8>&)> file_loader;
     // Optional range read (offset, size, data) for streaming file reads.
     std::function<bool(const std::string&, u64, u64, std::vector<u8>&)> file_range_loader;
+    // Optional file size lookup for SEEK_END and short-read handling.
+    std::function<bool(const std::string&, u64&)> file_size_loader;
     // Interrupt dispatch state
-    std::vector<EeCpu> irq_saved;
+    std::vector<IrqFrame> irq_frames;
     // User contexts suspended while a guest-installed syscall handler (SetSyscall) runs.
     std::vector<EeCpu> syscall_saved;
-    u32 irq_ack_bit = 0;
-    u32 irq_ack_dmac = 0xFFFFFFFFu;
+    u32 intc_delay = 0;          // instructions remaining before a newly raised INTC line is delivered
     u32 irq_return_addr = 0;
     u32 thread_exit_addr = 0;
     bool in_irq = false;
@@ -340,6 +403,10 @@ struct System {
     u64 next_vblank = 0;
     u64 vblank_period = 2460060;  // 147.456 MHz bus clock / 59.94 Hz
     u32 slice_budget = 0x4000;
+    // Diagnostic ring of the most recent DMAtags processed (used by the diag harness).
+    struct DmaTagDbg { u32 ch = 0, tadr = 0, madr = 0, qwc = 0, id = 0; u64 lo = 0, hi = 0; };
+    DmaTagDbg dma_dbg[32]{};
+    u32 dma_dbg_seq = 0;
     std::string kput_buf;
     std::string log;
     std::vector<std::string> recent_prints;
@@ -462,6 +529,8 @@ struct System {
     // Interrupt handlers (HLE threads are not modelled; handlers are invoked synchronously)
     void vblank();
     void check_irq(EeCpu& c);
+    IntcHandler* find_irq_handler(bool dmac, u32 cause, u32 after_id, size_t& out_index);
+    void enter_irq_handler(EeCpu& c, bool dmac, u32 cause, IntcHandler& h);
     // Synthetic IOP SIF command endpoint (answers the commands a game needs to boot).
     void sif_iop_receive(u32 src, u32 dst, u32 size, u32 attr);
     void sif_iop_send_packet(const u32* words, u32 word_count);
@@ -470,6 +539,9 @@ struct System {
                            const u8* data, u32 data_size, u32 data_dest);
     u32  sif_iop_rpc_call(u32 sid, u32 rpc_number, const u8* send, u32 send_size,
                           std::vector<u8>& reply);
+    u32  fileio_rpc_custom(u32 rpc_number, const u8* send, u32 send_size,
+                           std::vector<u8>& reply);
+    void fileio_process_pending();
     void sif_raise_dmac5();
     void sif_iop_pump();
     void pfs_process_pending();
@@ -488,6 +560,10 @@ struct System {
     void soundsys_vblank();
     u32  sif_scream_rpc(u32 sid, u32 rpc_number, const u8* send, u32 send_size,
                         std::vector<u8>& reply);
+    // Synthetic DARE_RE.IRX RPC server (SID 0x12345678).
+    bool dare_read_range(const std::string& path, u64 offset, u64 size, std::vector<u8>& out);
+    bool dare_load_image(const std::string& raw_path);
+    u32  sif_dare_rpc(u32 rpc_number, const u8* send, u32 send_size, std::vector<u8>& reply);
     void pad_update_slot(int port, int slot);
     void pad_update_all();
 

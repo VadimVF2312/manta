@@ -7,6 +7,7 @@
 #include "../src/system.h"
 #include "../src/loader/elf.h"
 #include "../src/loader/iso.h"
+#include "../src/loader/dir_disc.h"
 #include "../src/ee/cpu.h"
 #include "../src/version.h"
 #include "window.h"
@@ -55,6 +56,8 @@ void usage() {
         "       manta [options] --dir <extracted disc dir> [-- guest args...]\n"
         "\n"
         "Options:\n"
+        "  --dir DIR           load a disc from an extracted folder (SYSTEM.CNF);\n"
+        "                      --extracted/--unpacked are aliases, --iso DIR works too\n"
         "  --no-window         run headless (no GUI window)\n"
         "  --frames N          stop after N vblanks\n"
         "  --screenshot FILE   save the last presented frame as a 24-bit BMP\n"
@@ -127,62 +130,6 @@ bool write_bmp(const std::string& path, const std::vector<u32>& px, int w, int h
     return (bool)f;
 }
 
-std::string trim(const std::string& s) {
-    size_t a = 0, b = s.size();
-    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
-    return s.substr(a, b - a);
-}
-
-std::string upper(std::string s) {
-    for (auto& c : s) c = (char)std::toupper((unsigned char)c);
-    return s;
-}
-
-// Directory-backed "disc" (extracted ISO) support for PC development.
-struct DirDisc {
-    std::string root;
-    bool read(const std::string& rel, std::vector<u8>& out) const {
-        std::string p = rel;
-        for (auto& c : p) if (c == '\\') c = '/';
-        size_t colon = p.find(':');
-        if (colon != std::string::npos && colon < 16) p = p.substr(colon + 1);
-        while (!p.empty() && p.front() == '/') p.erase(p.begin());
-        size_t semi = p.find(';');
-        if (semi != std::string::npos) p.resize(semi);
-        std::string full = root + "/" + p;
-        if (read_file(full, out)) return true;
-        // Case-insensitive fallback: try uppercased and lowercased variants.
-        if (read_file(root + "/" + upper(p), out)) return true;
-        return false;
-    }
-    std::string boot_path() const {
-        std::vector<u8> cnf;
-        if (!read("SYSTEM.CNF", cnf)) return {};
-        std::string text((const char*)cnf.data(), cnf.size());
-        size_t pos = 0;
-        while (pos < text.size()) {
-            size_t nl = text.find('\n', pos);
-            std::string line = trim(text.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos));
-            pos = (nl == std::string::npos) ? text.size() : nl + 1;
-            size_t eq = line.find('=');
-            if (eq == std::string::npos) continue;
-            std::string key = upper(trim(line.substr(0, eq)));
-            if (key == "BOOT2" || key == "BOOT") {
-                std::string val = trim(line.substr(eq + 1));
-                for (auto& c : val) if (c == '\\') c = '/';
-                size_t colon = val.find(':');
-                if (colon != std::string::npos && colon < 16) val = val.substr(colon + 1);
-                while (!val.empty() && val.front() == '/') val.erase(val.begin());
-                size_t semi = val.find(';');
-                if (semi != std::string::npos) val.resize(semi);
-                return val;
-            }
-        }
-        return {};
-    }
-};
-
 void write_guest_argv(System& sys, const std::vector<std::string>& args, u32 ptr_table, u32 str_area) {
     u32 sp = str_area;
     for (size_t i = 0; i < args.size() && i < 16; i++) {
@@ -210,7 +157,10 @@ int main(int argc, char** argv) {
         if (a == "--version") { std::printf("Manta %s\n", MANTA_VERSION); return 0; }
         if (a == "--elf" && i + 1 < argc) { opt.elf = argv[++i]; continue; }
         if (a == "--iso" && i + 1 < argc) { opt.iso = argv[++i]; continue; }
-        if (a == "--dir" && i + 1 < argc) { opt.dir = argv[++i]; continue; }
+        if ((a == "--dir" || a == "--extracted" || a == "--unpacked") && i + 1 < argc) {
+            opt.dir = argv[++i];
+            continue;
+        }
         if (a == "--log" && i + 1 < argc) { opt.log = argv[++i]; continue; }
         if (a == "--screenshot" && i + 1 < argc) { opt.screenshot = argv[++i]; continue; }
         if ((a == "--no-window" || a == "--headless")) { opt.no_window = true; continue; }
@@ -236,6 +186,11 @@ int main(int argc, char** argv) {
             return 2;
         }
         opt.guest_args.push_back(a);
+    }
+    // A directory passed to --iso is treated as an extracted disc.
+    if (!opt.iso.empty() && opt.dir.empty() && DirDisc::is_directory(opt.iso)) {
+        opt.dir = opt.iso;
+        opt.iso.clear();
     }
     if (opt.elf.empty() && opt.iso.empty() && opt.dir.empty()) {
         usage();
@@ -286,6 +241,9 @@ int main(int argc, char** argv) {
         sys.file_range_loader = [&iso](const std::string& p, u64 off, u64 size, std::vector<u8>& out) {
             return iso.load_file_range(p, off, size, out);
         };
+        sys.file_size_loader = [&iso](const std::string& p, u64& out) {
+            return iso.file_size(p, out);
+        };
     } else if (!opt.dir.empty()) {
         dir.root = opt.dir;
         std::string boot = dir.boot_path();
@@ -300,6 +258,12 @@ int main(int argc, char** argv) {
         guest_argv0 = boot;
         sys.file_loader = [&dir](const std::string& p, std::vector<u8>& out) {
             return dir.read(p, out);
+        };
+        sys.file_range_loader = [&dir](const std::string& p, u64 off, u64 size, std::vector<u8>& out) {
+            return dir.read_range(p, off, size, out);
+        };
+        sys.file_size_loader = [&dir](const std::string& p, u64& out) {
+            return dir.file_size(p, out);
         };
     } else {
         if (!read_file(opt.elf, elf_data)) {

@@ -4,6 +4,11 @@
 
 struct System;
 
+// Temporary development watchpoint for diagnostic builds (disabled when budget is 0).
+extern u32 g_dbg_pc, g_watch_lo, g_watch_hi;
+extern int g_watch_budget;
+void dbg_write_hook(u32 a, u64 v, int size, bool wide);
+
 // Segment map for the EE (physical 29-bit space):
 //   seg 0,8   cached RAM mirror        seg 2,A  uncached RAM mirror
 //   seg 3,B   uncached-accelerated     seg 7    scratchpad (0x70000000)
@@ -46,18 +51,22 @@ struct Bus {
         return lo;
     }
     inline void write8(u32 a, u8 v) {
+        if (g_watch_budget && (u32)((a & 0x01FFFFFFu) - g_watch_lo) < (u32)(g_watch_hi - g_watch_lo)) dbg_write_hook(a, v, 1, false);
         if (in_ram(a)) { *ram_ptr(ram, a) = v; return; }
         slow_write(a, v, 1);
     }
     inline void write16(u32 a, u16 v) {
+        if (g_watch_budget && (u32)((a & 0x01FFFFFFu) - g_watch_lo) < (u32)(g_watch_hi - g_watch_lo)) dbg_write_hook(a, v, 2, false);
         if (in_ram(a) && (a & 1) == 0) { wr16(ram_ptr(ram, a), v); return; }
         slow_write(a, v, 2);
     }
     inline void write32(u32 a, u32 v) {
+        if (g_watch_budget && (u32)((a & 0x01FFFFFFu) - g_watch_lo) < (u32)(g_watch_hi - g_watch_lo)) dbg_write_hook(a, v, 4, false);
         if (in_ram(a) && (a & 3) == 0) { wr32(ram_ptr(ram, a), v); return; }
         slow_write(a, v, 4);
     }
     inline void write64(u32 a, u64 v) {
+        if (g_watch_budget && (u32)((a & 0x01FFFFFFu) - g_watch_lo) < (u32)(g_watch_hi - g_watch_lo)) dbg_write_hook(a, v, 8, false);
         if (in_ram(a) && (a & 7) == 0) { wr64(ram_ptr(ram, a), v); return; }
         slow_write(a, (u32)v, 4); slow_write(a + 4, (u32)(v >> 32), 4);
     }

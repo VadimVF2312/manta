@@ -1126,6 +1126,26 @@ bool IsoImage::load_file(const std::string& path, std::vector<u8>& out) {
     return false;
 }
 
+bool IsoImage::file_size(const std::string& path, u64& out) {
+    out = 0;
+    if (!file_.is_open()) return false;
+    if (iso_ok_) {
+        IsoEntry e;
+        if (iso_find(path, e) && !e.dir) {
+            out = e.size;
+            return true;
+        }
+    }
+    if (udf_ok_) {
+        UdfNode n;
+        if (udf_find(path, n) && n.file_type == kUdfFileRegular) {
+            out = n.size;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool IsoImage::load_file_range(const std::string& path, u64 offset, u64 size,
                                std::vector<u8>& out) {
     out.clear();

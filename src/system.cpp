@@ -5,6 +5,7 @@
 #include "pfs_pack.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -120,10 +121,9 @@ void System::reset() {
     heap_end = 0;
     stack_alloc = kRamEnd - 0x40000u;  // below the default 128 KB main stack
     args_addr = kSargsAddr;
-    irq_saved.clear();
+    irq_frames.clear();
     syscall_saved.clear();
-    irq_ack_bit = 0;
-    irq_ack_dmac = 0xFFFFFFFFu;
+    intc_delay = 0;
     in_irq = false;
     idle = false;
     vsync_flag_ptr = vsync_csr_ptr = 0;
@@ -190,7 +190,18 @@ void System::logf(const char* fmt, ...) {
 // ---------------------------------------------------------------------------------------------
 
 void System::intc_raise(u32 bit) {
-    if (bit < 32) i_stat |= (1u << bit);
+    if (bit >= 32) return;
+    const u32 mask = 1u << bit;
+    if (!(i_stat & mask)) {
+        i_stat |= mask;
+        // Hardware interrupt lines are not taken by the CPU instantly. Keep a short
+        // delivery window (in instructions) so guest polling loops can observe
+        // INTC_STAT before the kernel dispatcher acknowledges (clears) the cause,
+        // while still interrupting before a poll helper can execute `di` and
+        // suppress the handler entirely.
+        constexpr u32 kIntcDelay = 12;
+        if (intc_delay < kIntcDelay) intc_delay = kIntcDelay;
+    }
 }
 
 bool System::intr_pending() const { return (i_stat & i_mask) != 0; }
@@ -355,8 +366,8 @@ void System::io_write(u32 p, u32 v, int size) {
     }
     if (p >= 0x10008000u && p < 0x1000E000u) { dmac_write(p - 0x10008000u, v); return; }
     if (p >= 0x1000E000u && p < 0x1000E100u) { dmac_write(0x6000u + (p - 0x1000E000u), v); return; }
-    if (p == 0x1000F000u) { i_stat &= ~v; return; }
-    if (p == 0x1000F010u) { i_mask = v; return; }
+    if (p == 0x1000F000u) { i_stat &= ~v; return; }   // W1C acknowledge
+    if (p == 0x1000F010u) { i_mask ^= v; return; }    // write 1 toggles the mask bit
     if (p == 0x1000F180u) {
         char ch = (char)(v & 0xFF);
         if (ch == '\r') return;
@@ -508,74 +519,93 @@ void System::vblank() {
     // Hardware interrupts are generated continuously; the GS VSINT flag is sticky until acked.
 }
 
+// Find the next enabled handler matching `dmac`/`cause` in kernel queue order.
+// `after_id` == 0 starts at the front; otherwise scanning resumes after that handler.
+// Handler IDs stay valid across insert/remove because removed entries keep their slot.
+IntcHandler* System::find_irq_handler(bool dmac, u32 cause, u32 after_id, size_t& out_index) {
+    size_t start = 0;
+    if (after_id != 0) {
+        start = handlers.size();
+        for (size_t i = 0; i < handlers.size(); i++) {
+            if (handlers[i].id == after_id) { start = i + 1; break; }
+        }
+    }
+    for (size_t i = start; i < handlers.size(); i++) {
+        IntcHandler& h = handlers[i];
+        if (h.used && h.enabled && h.dmac == dmac && h.cause == cause) {
+            out_index = i;
+            return &h;
+        }
+    }
+    return nullptr;
+}
+
+void System::enter_irq_handler(EeCpu& c, bool dmac, u32 cause, IntcHandler& h) {
+    IrqFrame frame;
+    frame.saved = c;
+    frame.dmac = dmac;
+    frame.cause = cause;
+    frame.last_handler_id = h.id;
+    irq_frames.push_back(frame);
+    in_irq = true;
+    logf("[irq] enter %s %u handler=%08x pc=%08x ra=%08x i_stat=%08x d_stat=%08x\n",
+         dmac ? "dmac" : "intc", cause, h.fn, c.pc, gpr32(c, 31), i_stat, d_stat);
+    c.stop = 0;
+    c.branch_pending = 0;
+    c.branch_flag = 0;
+    set_gpr32(c, 4, cause);
+    set_gpr32(c, 5, h.arg);
+    set_gpr32(c, 28, h.gp);
+    set_gpr32(c, 31, irq_return_addr);
+    c.pc = h.fn;
+}
+
 void System::check_irq(EeCpu& c) {
     // Advance the synthetic IOP packet queue / client state machine before checking for
     // pending interrupts, so newly queued IOP->EE packets can be delivered right away.
     sif_iop_pump();
-    if (in_irq || !irq_saved.empty()) return;
+    if (in_irq || !irq_frames.empty()) return;
     if (exit_requested || halt_cpu) return;
-    u32 pend = i_stat & i_mask;
-    u32 dmac_pend = d_stat & ((d_stat >> 16) & 0x3FFu) & 0x3FFu;
-    if (!pend && !dmac_pend) return;
-    u32 status = c.cop0[12];
-    if (!(status & 0x01u) || !(status & 0x10000u) || (status & 0x02u) || (status & 0x04u)) return;
 
-    // DMAC channel interrupt (EE INT1): serviced independently of the INTC mask.
-    while (dmac_pend) {
-        u32 ch = 0;
-        while (ch < 10 && !(dmac_pend & (1u << ch))) ch++;
-        if (ch >= 10) break;
-        IntcHandler* found = nullptr;
-        for (auto& h : handlers) {
-            if (h.used && h.enabled && h.dmac && h.cause == ch) { found = &h; break; }
-        }
-        if (!found) {
-            // No handler registered: acknowledge the channel status bit directly.
+    const u32 status = c.cop0[12];
+    const bool master = (status & 0x01u) && (status & 0x10000u) &&
+                        !(status & 0x02u) && !(status & 0x04u);
+    if (!master) return;
+
+    // DMAC channel interrupt (EE INT1 / Cause.IP3): serviced independently of the INTC mask.
+    if (status & 0x800u) {
+        u32 dmac_pend = d_stat & ((d_stat >> 16) & 0x3FFu) & 0x3FFu;
+        while (dmac_pend) {
+            u32 ch = 0;
+            while (ch < 10 && !(dmac_pend & (1u << ch))) ch++;
+            if (ch >= 10) break;
+            // The kernel acknowledges the channel in D_STAT before calling handlers.
             d_stat &= ~(1u << ch);
-            dmac_pend = d_stat & ((d_stat >> 16) & 0x3FFu) & 0x3FFu;
-            continue;
+            size_t idx = 0;
+            IntcHandler* found = find_irq_handler(true, ch, 0, idx);
+            if (!found) {
+                dmac_pend = d_stat & ((d_stat >> 16) & 0x3FFu) & 0x3FFu;
+                continue;
+            }
+            enter_irq_handler(c, true, ch, *found);
+            return;
         }
-        irq_ack_bit = 0;
-        irq_ack_dmac = ch;
-        irq_saved.push_back(c);
-        in_irq = true;
-        logf("[irq] enter dmac ch=%u handler=%08x pc=%08x ra=%08x d_stat=%08x\n",
-             ch, found->fn, c.pc, gpr32(c, 31), d_stat);
-        c.stop = 0;
-        c.branch_pending = 0;
-        c.branch_flag = 0;
-        c.gpr[4][0] = sext32to64(ch);
-        c.gpr[31][0] = sext32to64(irq_return_addr);
-        c.pc = found->fn;
-        return;
     }
 
+    // INTC interrupt (EE INT0 / Cause.IP2).
+    if (!(status & 0x400u) || intc_delay > 0) return;
+    u32 pend = i_stat & i_mask;
     if (!pend) return;
     u32 bit = 0;
     while (bit < 32 && !(pend & (1u << bit))) bit++;
     if (bit >= 32) return;
 
-    IntcHandler* found = nullptr;
-    for (auto& h : handlers) {
-        if (h.used && h.enabled && !h.dmac && h.cause == bit) { found = &h; break; }
-    }
-    if (!found) {
-        // Kernel acknowledges unhandled enabled interrupts.
-        i_stat &= ~(1u << bit);
-        return;
-    }
-    irq_ack_bit = 1u << bit;
-    irq_ack_dmac = 0xFFFFFFFFu;
-    irq_saved.push_back(c);
-    in_irq = true;
-    logf("[irq] enter intc bit=%u handler=%08x pc=%08x ra=%08x i_stat=%08x\n",
-         bit, found->fn, c.pc, gpr32(c, 31), i_stat);
-    c.stop = 0;
-    c.branch_pending = 0;
-    c.branch_flag = 0;
-    c.gpr[4][0] = sext32to64(bit);
-    c.gpr[31][0] = sext32to64(irq_return_addr);
-    c.pc = found->fn;
+    // The kernel's INTC dispatcher acknowledges the cause (W1C) before calling handlers.
+    i_stat &= ~(1u << bit);
+    size_t idx = 0;
+    IntcHandler* found = find_irq_handler(false, bit, 0, idx);
+    if (!found) return;  // unhandled enabled interrupt is acknowledged
+    enter_irq_handler(c, false, bit, *found);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -674,6 +704,235 @@ void System::sif_iop_pump() {
     for (size_t i = 0; i < pkt.size(); i++)
         bus.write32(sif.ee_pktbuf + (u32)i * 4u, pkt[i]);
     sif_raise_dmac5();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic FILEIO (SID 0x80000001)
+// ---------------------------------------------------------------------------------------------
+//
+// Older clients call the FILEIO RPCs synchronously and expect the result in the RPC reply.
+// Some newer Sony client libraries wrap FILEIO in an async protocol instead: the request
+// packet starts with { wake_token, result_ptr, 4 } and the RPC only acknowledges that the
+// request was queued. The IOP then fills a completion block in EE RAM (its address is sent
+// in the RPC 0xFF version handshake), writes any bulk read data straight into the caller's
+// buffer, and raises SIF command CID 0x80000011 so the EE-side handler copies the result
+// payload and signals the wake token (a semaphore id).
+static void put_u32(std::vector<u8>& out, u32 v);
+static u32 get_u32(const u8* p, u32 size, u32 off);
+
+static void fio_set32(std::vector<u8>& b, size_t off, u32 v) {
+    if (off + 4 > b.size()) return;
+    b[off + 0] = (u8)(v & 0xFF);
+    b[off + 1] = (u8)((v >> 8) & 0xFF);
+    b[off + 2] = (u8)((v >> 16) & 0xFF);
+    b[off + 3] = (u8)((v >> 24) & 0xFF);
+}
+
+u32 System::fileio_rpc_custom(u32 rpc_number, const u8* send, u32 send_size,
+                              std::vector<u8>& reply) {
+    if (!send || send_size < 0x14) return 0;
+    const u32 token = get_u32(send, send_size, 0);
+    const u32 result_ptr = get_u32(send, send_size, 4);
+    const u32 result_size_req = get_u32(send, send_size, 8);
+    const u32 result_size = (result_size_req && result_size_req <= 4) ? result_size_req : 4u;
+    s32 result = -1;
+
+    Sif::PendingFileIo pend;
+    pend.block_addr = sif.fileio_completion;
+    pend.block.assign(0xa4, 0);
+
+    auto fd_of = [&](u32 fd) -> Sif::FileIoFd* {
+        if (fd < 3u) return nullptr;
+        u32 idx = fd - 3u;
+        if (idx >= sif.fileio_fds.size() || !sif.fileio_fds[idx].used) return nullptr;
+        return &sif.fileio_fds[idx];
+    };
+    auto load_range = [&](const std::string& path, u64 off, u32 size, std::vector<u8>& out) -> bool {
+        out.clear();
+        if (file_range_loader) return file_range_loader(path, off, size, out);
+        if (!file_loader) return false;
+        std::vector<u8> whole;
+        if (!file_loader(path, whole)) return false;
+        size_t a = off < whole.size() ? (size_t)off : whole.size();
+        size_t n = std::min<size_t>((size_t)size, whole.size() - a);
+        out.assign(whole.begin() + a, whole.begin() + a + n);
+        return true;
+    };
+
+    if (rpc_number == 0u) {  // open: flags @+0x0c, path @+0x14 (up to 0x400 bytes)
+        std::string path;
+        for (u32 i = 0; i < 0x400u && 0x14u + i < send_size; i++) {
+            char ch = (char)send[0x14u + i];
+            if (!ch) break;
+            path.push_back(ch);
+        }
+        const u32 flags = get_u32(send, send_size, 0x0c);
+        bool exists = false;
+        u64 fsize = 0;
+        if (!path.empty()) {
+            if (file_size_loader && file_size_loader(path, fsize)) {
+                exists = true;
+            } else if (file_range_loader) {
+                std::vector<u8> probe;
+                exists = file_range_loader(path, 0, 1, probe);
+                if (exists) fsize = probe.size();
+            } else if (file_loader) {
+                std::vector<u8> whole;
+                exists = file_loader(path, whole);
+                if (exists) fsize = whole.size();
+            }
+        }
+        if (!exists) {
+            result = -2;  // ENOENT
+            logf("[fileio] open \"%s\" FAILED\n", path.c_str());
+        } else {
+            size_t slot = sif.fileio_fds.size();
+            for (size_t i = 0; i < sif.fileio_fds.size(); i++) {
+                if (!sif.fileio_fds[i].used) { slot = i; break; }
+            }
+            if (slot == sif.fileio_fds.size()) sif.fileio_fds.emplace_back();
+            auto& f = sif.fileio_fds[slot];
+            f.used = true;
+            f.path = path;
+            f.pos = 0;
+            f.size = fsize;
+            f.flags = flags;
+            result = (s32)(3u + slot);
+            logf("[fileio] open \"%s\" flags=%08x -> fd=%d size=%llu\n",
+                 path.c_str(), flags, result, (unsigned long long)fsize);
+        }
+    } else if (rpc_number == 1u) {  // close: fd @+0x0c
+        u32 fd = get_u32(send, send_size, 0x0c);
+        if (Sif::FileIoFd* f = fd_of(fd)) {
+            f->used = false;
+            result = 0;
+            logf("[fileio] close fd=%u\n", fd);
+        } else {
+            result = -9;  // EBADF
+        }
+    } else if (rpc_number == 2u) {  // read: fd @+0x0c, ptr @+0x10, size @+0x14
+        const u32 fd = get_u32(send, send_size, 0x0c);
+        const u32 ptr = get_u32(send, send_size, 0x10);
+        const s32 rsize = (s32)get_u32(send, send_size, 0x14);
+        Sif::FileIoFd* f = fd_of(fd);
+        if (!f) {
+            result = -9;
+        } else if (rsize < 0) {
+            result = -22;
+        } else if (rsize == 0) {
+            result = 0;
+        } else {
+            u32 want = (u32)rsize;
+            if (want > 0x1000000u) want = 0x1000000u;  // sanity cap (16 MB per request)
+            std::vector<u8> data;
+            bool ok = true;
+            u32 got = 0;
+            if (f->size && f->pos >= f->size) {
+                got = 0;
+            } else {
+                ok = load_range(f->path, f->pos, want, data);
+                if (ok) {
+                    if (data.size() > (size_t)want) data.resize(want);
+                    got = (u32)data.size();
+                    f->pos += got;
+                }
+            }
+            if (!ok) {
+                result = -5;  // EIO
+            } else {
+                result = (s32)got;
+                // Split the transfer around 64-byte alignment: the unaligned head/tail go
+                // into the completion block's read_data, the aligned middle is written
+                // straight into EE memory like the IOP driver's SIF DMA.
+                u32 head_len = 0, main_len = 0, tail_len = 0;
+                if (want < 64u) {
+                    head_len = want;
+                } else {
+                    const u32 mis = ptr & 0x3Fu;
+                    head_len = mis ? (64u - mis) : 0u;
+                    if (head_len > want) head_len = want;
+                    main_len = (want - head_len) & ~63u;
+                    tail_len = want - head_len - main_len;
+                }
+                u32 h = std::min(got, head_len);
+                u32 m = (got > h) ? std::min(got - h, main_len) : 0u;
+                u32 t = (got > h + m) ? std::min(got - h - m, tail_len) : 0u;
+                if (h) memcpy(pend.block.data() + 0x24, data.data(), h);              // buf1
+                if (t) memcpy(pend.block.data() + 0x64, data.data() + h + m, t);     // buf2
+                fio_set32(pend.block, 0x14, h);
+                fio_set32(pend.block, 0x18, t);
+                fio_set32(pend.block, 0x1c, ptr);
+                fio_set32(pend.block, 0x20, ptr + h + main_len);
+                if (m) {
+                    pend.data_dest = ptr + h;
+                    pend.data.assign(data.begin() + h, data.begin() + h + m);
+                }
+                logf("[fileio] read fd=%u ptr=%08x size=%u -> %u (head %u main %u tail %u)\n",
+                     fd, ptr, want, got, h, m, t);
+            }
+        }
+    } else if (rpc_number == 4u) {  // lseek: fd @+0x0c, offset @+0x10, whence @+0x14
+        const u32 fd = get_u32(send, send_size, 0x0c);
+        const s32 off = (s32)get_u32(send, send_size, 0x10);
+        const s32 whence = (s32)get_u32(send, send_size, 0x14);
+        Sif::FileIoFd* f = fd_of(fd);
+        if (!f) {
+            result = -9;
+        } else {
+            s64 base = 0;
+            if (whence == 0) base = 0;
+            else if (whence == 1) base = (s64)f->pos;
+            else if (whence == 2) base = (s64)f->size;
+            else base = -1;
+            s64 np = (base < 0) ? -1 : base + off;
+            if (np < 0) {
+                result = -22;
+            } else {
+                f->pos = (u64)np;
+                result = (s32)np;
+                logf("[fileio] lseek fd=%u off=%d whence=%d -> %d\n", fd, off, whence, result);
+            }
+        }
+    } else {
+        result = -1;  // unsupported operation: complete with an error instead of hanging
+        logf("[fileio] unhandled op %u (send=%u)\n", rpc_number, send_size);
+    }
+
+    fio_set32(pend.block, 0, token);
+    fio_set32(pend.block, 4, rpc_number);  // opcode; 2 = read_data dispatch in the handler
+    fio_set32(pend.block, 8, result_ptr);
+    fio_set32(pend.block, 0x0c, result_size);
+    fio_set32(pend.block, 0x10, (u32)result);
+
+    if (pend.block_addr) {
+        sif.fileio_pending.push_back(std::move(pend));
+    } else {
+        logf("[fileio] no completion block address (missing RPC 0xFF handshake)\n");
+    }
+    put_u32(reply, 1u);  // non-zero: request accepted, guest waits on the wake token
+    return 1u;
+}
+
+void System::fileio_process_pending() {
+    for (size_t i = 0; i < sif.fileio_pending.size();) {
+        auto& p = sif.fileio_pending[i];
+        if (p.delay > 0) {
+            p.delay--;
+            i++;
+            continue;
+        }
+        if (p.data_dest && !p.data.empty()) {
+            for (size_t k = 0; k < p.data.size(); k++)
+                bus.write8(p.data_dest + (u32)k, p.data[k]);
+        }
+        if (p.block_addr && !p.block.empty()) {
+            for (size_t k = 0; k < p.block.size(); k++)
+                bus.write8(p.block_addr + (u32)k, p.block[k]);
+        }
+        // Trigger the EE-side FILEIO completion handler (CID 0x80000011).
+        sif_iop_send_cmd(0x80000011u, nullptr, 0);
+        sif.fileio_pending.erase(sif.fileio_pending.begin() + (long)i);
+    }
 }
 
 void System::pfs_process_pending() {
@@ -1360,6 +1619,446 @@ void System::soundsys_vblank() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Synthetic DARE_RE.IRX (SID 0x12345678: Ubisoft DI image loader + UbiSound driver)
+// ---------------------------------------------------------------------------------------------
+//
+// DARE is a single IOP module that registers SID 0x12345678. Its EE client library talks:
+//   RPC 0 (low):  sound init handshake ("M9.2.9" version string), replies iRet=1 in 64 bytes
+//   RPC 0x8001xxxx: system helpers (thread stack, critical sections, async request queue)
+//   RPC 0x8002xxxx: DI archive loader (image open/search/read/poll/cancel)
+//   RPC 0x8004xxxx: UbiSound / SPU streaming commands
+//
+// DI archive ("DI Imager Header"): the .IMG starts with a 0x800-byte sector holding a
+// header whose dwords are {magic 0x434d6c64, header_end_file_offset, entries_begin,
+// entries_end, strings_off, ..., hash_off}. Everything after file offset 0x800 up to
+// header_end is the header buffer; the driver subtracts 0x800 from the fields to get
+// offsets inside that buffer. Entries are 0x30 bytes:
+//   +0x00 name offset (into strings buffer)   +0x04 next sibling index
+//   +0x08 parent index                        +0x0c first child index
+//   +0x10 flag   +0x14 type   +0x18 zipped size   +0x1c unzipped size
+//   +0x20 file data offset (from start of the .IMG file)
+// Entry 0 is the root sentinel; paths are derived by walking parent links (e.g.
+// "PAL\LE\LANG_AR.FBZ"). diSearchFile returns handle 0x400|entry_index; RPC 0x10 takes
+// {handle, EE dest, offset within file data, size, flags} and reads from the archive.
+
+namespace {
+std::string dare_norm_key(const std::string& in) {
+    std::string p = in;
+    for (char& c : p) if (c == '/') c = '\\';
+    const size_t colon = p.find(':');
+    if (colon != std::string::npos && colon < 16) p.erase(0, colon + 1);
+    const size_t semi = p.find(';');
+    if (semi != std::string::npos) p.resize(semi);
+    std::string out;
+    bool sep = false;
+    for (char c : p) {
+        if (c == '\\') {
+            if (!out.empty()) sep = true;
+            continue;
+        }
+        if (sep) { out.push_back('\\'); sep = false; }
+        out.push_back((char)std::toupper((unsigned char)c));
+    }
+    while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
+    return out;
+}
+
+std::string dare_disc_path(const std::string& in) {
+    std::string p = in;
+    const size_t colon = p.find(':');
+    if (colon != std::string::npos && colon < 16) p.erase(0, colon + 1);
+    const size_t semi = p.find(';');
+    if (semi != std::string::npos) p.resize(semi);
+    while (!p.empty() && (p.front() == '\\' || p.front() == '/')) p.erase(p.begin());
+    while (!p.empty() && (p.back() == ' ' || p.back() == '.' || p.back() == '\\' || p.back() == '/'))
+        p.pop_back();
+    return p;
+}
+
+std::string dare_read_cstr(const u8* send, u32 send_size, u32 off, u32 max_len) {
+    std::string out;
+    if (!send || off >= send_size) return out;
+    const u32 end = std::min<u32>(send_size, off + max_len);
+    for (u32 i = off; i < end && send[i]; i++) out.push_back((char)send[i]);
+    return out;
+}
+}  // namespace
+
+bool System::dare_read_range(const std::string& path, u64 offset, u64 size, std::vector<u8>& out) {
+    out.clear();
+    if (file_range_loader) return file_range_loader(path, offset, size, out);
+    if (!file_loader) return false;
+    std::vector<u8> whole;
+    if (!file_loader(path, whole)) return false;
+    if (offset >= whole.size()) return true;
+    const size_t avail = whole.size() - (size_t)offset;
+    const size_t n = (size_t)std::min<u64>(size, (u64)avail);
+    out.assign(whole.begin() + (size_t)offset, whole.begin() + (size_t)offset + n);
+    return true;
+}
+
+bool System::dare_load_image(const std::string& raw_path) {
+    auto& d = sif.dare;
+    d = Sif::DareState{};
+    if (!file_range_loader && !file_loader) {
+        logf("[dare] no file loader available\n");
+        return false;
+    }
+    const std::string disc = dare_disc_path(raw_path);
+    std::vector<u8> head;
+    if (disc.empty() || !dare_read_range(disc, 0, 0x800, head) || head.size() < 0x30) {
+        logf("[dare] open image \"%s\" FAILED\n", disc.c_str());
+        return false;
+    }
+    auto rd = [](const std::vector<u8>& v, size_t o) -> u32 {
+        if (o + 4 > v.size()) return 0;
+        return (u32)v[o] | ((u32)v[o + 1] << 8) | ((u32)v[o + 2] << 16) | ((u32)v[o + 3] << 24);
+    };
+    if (rd(head, 0) != 0x434d6c64u) {
+        logf("[dare] open image \"%s\": bad magic %08x\n", disc.c_str(), rd(head, 0));
+        return false;
+    }
+    const u32 header_end = rd(head, 4);
+    if (header_end < 0x800u || header_end > 0x1000000u) {
+        logf("[dare] open image \"%s\": bad header size %08x\n", disc.c_str(), header_end);
+        return false;
+    }
+    std::vector<u8> hdr;
+    if (!dare_read_range(disc, 0x800, header_end - 0x800u, hdr) ||
+        hdr.size() < header_end - 0x800u) {
+        logf("[dare] open image \"%s\": header read failed\n", disc.c_str());
+        return false;
+    }
+    // The driver keeps file offsets in the header sector and subtracts the sector size
+    // (0x800) when addressing its header buffer.
+    auto field = [](u32 file_off) -> u32 { return file_off >= 0x800u ? file_off - 0x800u : 0u; };
+    const u32 entries_begin = field(rd(head, 8));
+    const u32 entries_end = field(rd(head, 12));
+    const u32 strings_off = field(rd(head, 16));
+    if (entries_end <= entries_begin || entries_end > hdr.size() ||
+        (entries_end - entries_begin) % 0x30u != 0 || strings_off >= hdr.size()) {
+        logf("[dare] open image \"%s\": bad header layout (entries %x..%x, strings %x, hdr %zu)\n",
+             disc.c_str(), entries_begin, entries_end, strings_off, hdr.size());
+        return false;
+    }
+    const u32 count = (entries_end - entries_begin) / 0x30u;
+    if (count > 0x400u) {
+        logf("[dare] open image \"%s\": too many entries (%u)\n", disc.c_str(), count);
+        return false;
+    }
+    struct RawEntry {
+        std::string name;
+        u32 parent = 0, flag = 0, type = 0, zipped = 0, unzipped = 0, offset = 0;
+    };
+    std::vector<RawEntry> raw(count);
+    for (u32 i = 0; i < count; i++) {
+        const u8* e = hdr.data() + entries_begin + (size_t)i * 0x30u;
+        auto rde = [e](u32 o) -> u32 {
+            return (u32)e[o] | ((u32)e[o + 1] << 8) | ((u32)e[o + 2] << 16) | ((u32)e[o + 3] << 24);
+        };
+        const u32 name_off = rde(0);
+        raw[i].parent = rde(8);
+        raw[i].flag = rde(16);
+        raw[i].type = rde(20);
+        raw[i].zipped = rde(24);
+        raw[i].unzipped = rde(28);
+        raw[i].offset = rde(32);
+        const size_t p = (size_t)strings_off + name_off;
+        if (p < hdr.size()) {
+            size_t e2 = p;
+            while (e2 < hdr.size() && hdr[e2]) e2++;
+            raw[i].name.assign((const char*)hdr.data() + p, e2 - p);
+        }
+    }
+    d.entries.resize(count);
+    for (u32 i = 0; i < count; i++) {
+        std::vector<std::string> parts;
+        u32 cur = i;
+        for (int guard = 0; cur != 0 && cur < count && guard < 64; guard++) {
+            if (!raw[cur].name.empty()) parts.push_back(raw[cur].name);
+            const u32 par = raw[cur].parent;
+            if (par == cur) break;
+            cur = par;
+        }
+        std::string full;
+        for (size_t k = parts.size(); k-- > 0;) {
+            if (!full.empty()) full.push_back('\\');
+            full += parts[k];
+        }
+        auto& e = d.entries[i];
+        e.path = dare_norm_key(full);
+        e.flag = raw[i].flag;
+        e.type = raw[i].type;
+        e.zipped = raw[i].zipped;
+        e.unzipped = raw[i].unzipped;
+        e.offset = raw[i].offset;
+        e.handle = 0x400u | i;
+    }
+    d.loaded = true;
+    d.image_path = disc;
+    d.image_handle = 3;  // synthetic IOP file fd returned by diGetImageFileHandle()
+    logf("[dare] image \"%s\" loaded: %u entries, header %u bytes, data base %06x\n",
+         disc.c_str(), count, header_end - 0x800u, rd(head, 0x14));
+    return true;
+}
+
+u32 System::sif_dare_rpc(u32 rpc_number, const u8* send, u32 send_size,
+                         std::vector<u8>& reply) {
+    reply.clear();
+    auto& d = sif.dare;
+    auto rd = [&](u32 off) -> u32 { return get_u32(send, send_size, off); };
+
+    // Direct handlers selected by SND_fn_pvRPC_IOPServerFunc for rpc numbers < 8.
+    if (rpc_number < 0x10000u) {
+        switch (rpc_number) {
+        case 0: {
+            char ver[9] = {};
+            if (send) {
+                for (u32 i = 0; i < 8 && i < send_size && send[i]; i++) ver[i] = (char)send[i];
+            }
+            logf("[dare] sound init version \"%s\"\n", ver);
+            reply.assign(64, 0);
+            put_u32(reply, 1u);  // SND_E_INIT_OK
+            return 1;
+        }
+        case 1:
+            logf("[dare] sound shutdown\n");
+            return 1;
+        case 2:
+            reply.assign(64, 0);
+            put_u32(reply, 0u);
+            return 1;
+        case 3:
+            logf("[dare] snd post-init conf %08x\n", rd(0));
+            return 1;
+        case 4:
+            return 1;
+        case 5:
+            reply.assign(64, 0);
+            put_u32(reply, 1u);
+            return 1;
+        case 6:
+            reply.assign(64, 0);
+            return 1;
+        case 7:
+            return 1;
+        default:
+            return 0;
+        }
+    }
+
+    const u32 family = rpc_number & 0x0fff0000u;
+    const u32 cmd = rpc_number & 0xffffu;
+    if (family == 0x00010000u) {
+        // System helper commands (0x80010003..0x80010008). None returns data.
+        if (d.misc_logs < 16) {
+            d.misc_logs++;
+            logf("[dare] sys cmd %04x send=%u arg0=%08x\n", cmd, send_size, rd(0));
+        }
+        return (cmd >= 3u && cmd <= 8u) ? 1u : 0u;
+    }
+    if (family == 0x00040000u) {
+        // UbiSound / SPU movie-stream commands. Only 0x107 returns a word.
+        switch (cmd) {
+        case 0x0001: {
+            if (d.misc_logs < 16) {
+                d.misc_logs++;
+                logf("[dare] snd cmd 0001 arg=%08x\n", rd(0));
+            }
+            return 1;
+        }
+        case 0x0100:
+            logf("[dare] snd mov init\n");
+            return 1;
+        case 0x0101:
+        case 0x0103:
+        case 0x0104:
+        case 0x0105:
+        case 0x0106:
+            if (d.misc_logs < 32) {
+                d.misc_logs++;
+                logf("[dare] snd mov cmd %04x send=%u arg0=%08x\n", cmd, send_size, rd(0));
+            }
+            return 1;
+        case 0x0102:
+            return 1;
+        case 0x0107:
+            put_u32(reply, 0u);  // ssMovGetTotalSent
+            return 1;
+        default:
+            logf("[dare] unhandled snd cmd %04x send=%u\n", cmd, send_size);
+            return 1;
+        }
+    }
+    if (family != 0x00020000u) {
+        logf("[dare] unhandled rpc %08x send=%u\n", rpc_number, send_size);
+        return 0;
+    }
+
+    auto find_by_path = [&](const std::string& raw) -> Sif::DareEntry* {
+        if (!d.loaded) return nullptr;
+        const std::string key = dare_norm_key(raw);
+        for (auto& e : d.entries)
+            if (!e.path.empty() && e.path == key) return &e;
+        return nullptr;
+    };
+    auto find_by_handle = [&](u32 h) -> Sif::DareEntry* {
+        if (!d.loaded || (h & ~0x3ffu) != 0x400u) return nullptr;
+        const u32 idx = h & 0x3ffu;
+        if (idx >= d.entries.size()) return nullptr;
+        return &d.entries[idx];
+    };
+
+    switch (cmd) {
+    case 0x0001: {  // diSetVerbose
+        d.verbose = rd(0);
+        return 1;
+    }
+    case 0x0002: {  // diLoadImage(path) -> image handle (header size? real returns IOP fd)
+        const std::string path = dare_read_cstr(send, send_size, 0, 0x400);
+        if (d.loaded) {
+            const std::string disc = dare_disc_path(path);
+            if (disc == d.image_path) {
+                put_u32(reply, d.image_handle);
+                logf("[dare] diLoadImage \"%s\" already loaded\n", path.c_str());
+                return 1;
+            }
+            logf("[dare] diLoadImage \"%s\" FAILED: \"%s\" still loaded\n",
+                 path.c_str(), d.image_path.c_str());
+            put_u32(reply, 0xffffffffu);
+            return 1;
+        }
+        logf("[dare] diLoadImage \"%s\"\n", path.c_str());
+        if (dare_load_image(path)) put_u32(reply, d.image_handle);
+        else put_u32(reply, 0xffffffffu);
+        return 1;
+    }
+    case 0x0003: {  // diResetFileCache + diUnloadImage
+        logf("[dare] diUnloadImage \"%s\"\n", d.image_path.c_str());
+        d = Sif::DareState{};
+        return 1;
+    }
+    case 0x0004: {  // diSearchFile(path) -> handle 0x400|index or -1
+        const std::string path = dare_read_cstr(send, send_size, 0, 0x400);
+        Sif::DareEntry* e = find_by_path(path);
+        put_u32(reply, e ? e->handle : 0xffffffffu);
+        if (e)
+            logf("[dare] diSearchFile \"%s\" -> %08x (entry %u: zipped=%u unzipped=%u offset=%llu flag=%u)\n",
+                 path.c_str(), e->handle, e->handle & 0x3ffu, e->zipped, e->unzipped,
+                 (unsigned long long)e->offset, e->flag);
+        else
+            logf("[dare] diSearchFile \"%s\" NOT FOUND\n", path.c_str());
+        return 1;
+    }
+    case 0x0005: {  // diSearchFile + metadata: {handle, unzipped, offset, zipped, flag}
+        const std::string path = dare_read_cstr(send, send_size, 0, 0x400);
+        Sif::DareEntry* e = find_by_path(path);
+        if (!e) {
+            logf("[dare] diSearchInfo \"%s\" NOT FOUND\n", path.c_str());
+            reply.assign(20, 0);
+            put_u32(reply, 0xffffffffu);
+            return 1;
+        }
+        put_u32(reply, e->handle);
+        put_u32(reply, e->unzipped);
+        put_u32(reply, (u32)e->offset);
+        put_u32(reply, e->zipped);
+        put_u32(reply, e->flag);
+        logf("[dare] diSearchInfo \"%s\" -> handle=%08x unzipped=%u offset=%u zipped=%u flag=%u\n",
+             path.c_str(), e->handle, e->unzipped, (u32)e->offset, e->zipped, e->flag);
+        return 1;
+    }
+    case 0x0010: {  // async read request: {handle, EE dest, file offset, size, flags} -> req id
+        if (send_size < 20) {
+            logf("[dare] read request too short (%u)\n", send_size);
+            put_u32(reply, 0xffffffffu);
+            return 1;
+        }
+        const u32 handle = rd(0);
+        const u32 dest = rd(4);
+        const u32 offset = rd(8);
+        u32 size = rd(12);
+        const u32 flags = rd(16);
+        Sif::DareEntry* e = find_by_handle(handle);
+        if (!e) {
+            logf("[dare] read invalid handle %08x (off=%u size=%u)\n", handle, offset, size);
+            put_u32(reply, 0xffffffffu);
+            return 1;
+        }
+        const u64 zipped = (u64)e->zipped;
+        u64 req = size;
+        if ((u64)offset >= zipped) {
+            req = 0;
+        } else if ((u64)offset + (u64)size > zipped) {
+            req = zipped - (u64)offset;
+            req = (req + 15ull) & ~15ull;  // server rounds clamped reads up to 16
+        }
+        if (req > 0x4000000ull) req = 0x4000000ull;
+        std::vector<u8> data;
+        const bool ok = dare_read_range(d.image_path, e->offset + (u64)offset, req, data);
+        if (!ok) {
+            logf("[dare] read \"%s\" off=%u size=%u FAILED\n", e->path.c_str(), offset, size);
+            put_u32(reply, 0xffffffffu);
+            return 1;
+        }
+        if (data.size() < req) data.resize((size_t)req, 0);
+        for (u64 k = 0; k < req; k++) bus.write8(dest + (u32)k, data[(size_t)k]);
+        const u32 id = d.next_req++;
+        put_u32(reply, id);
+        logf("[dare] read \"%s\" off=%u size=%u -> req=%u dest=%08x flags=%u (%llu bytes)\n",
+             e->path.c_str(), offset, size, id, dest, flags, (unsigned long long)req);
+        return 1;
+    }
+    case 0x0011: {  // poll request -> {done (nonzero = finished/invalid), out_word}
+        const u32 req = rd(0);
+        put_u32(reply, 1u);
+        put_u32(reply, 0u);
+        if (d.poll_logs < 8) {
+            d.poll_logs++;
+            logf("[dare] poll req=%d -> done\n", (s32)req);
+        }
+        return 1;
+    }
+    case 0x0012: {  // cancel/wait request (no reply)
+        if (d.cancel_logs < 8) {
+            d.cancel_logs++;
+            logf("[dare] cancel req=%d wait=%u\n", (s32)rd(0), rd(4));
+        }
+        return 1;
+    }
+    case 0x0013: {  // prefetch stream: start/reset by path (no reply)
+        const std::string path = dare_read_cstr(send, send_size, 0, 0x400);
+        if (d.misc_logs < 16) {
+            d.misc_logs++;
+            logf("[dare] prefetch start \"%s\"\n", path.c_str());
+        }
+        return 1;
+    }
+    case 0x0014:  // prefetch stop
+    case 0x0016:
+    case 0x0022:
+        if (d.misc_logs < 16) {
+            d.misc_logs++;
+            logf("[dare] misc rpc %04x send=%u\n", cmd, send_size);
+        }
+        return 1;
+    case 0x0015:
+    case 0x0017:
+    case 0x0020:
+    case 0x0021:
+        if (d.misc_logs < 16) {
+            d.misc_logs++;
+            logf("[dare] misc rpc %04x send=%u arg0=%08x arg1=%08x\n",
+                 cmd, send_size, rd(0), rd(4));
+        }
+        return 1;
+    default:
+        logf("[dare] unhandled DI rpc %04x send=%u\n", cmd, send_size);
+        return 0;
+    }
+}
+
 // Minimal synthetic IOP RPC server responses. Filled in per service as games need them.
 u32 System::sif_iop_rpc_call(u32 sid, u32 rpc_number, const u8* send, u32 send_size,
                              std::vector<u8>& reply) {
@@ -1367,6 +2066,9 @@ u32 System::sif_iop_rpc_call(u32 sid, u32 rpc_number, const u8* send, u32 send_s
     logf("[sif] RPC call sid=%08x rpc=%u send=%u bytes\n", sid, rpc_number, send_size);
     if (sid == 0x80000100u || sid == 0x80000101u) {
         return sif_pad_rpc(sid, rpc_number, send, send_size, reply);
+    }
+    if (sid == 0x12345678u) {
+        return sif_dare_rpc(rpc_number, send, send_size, reply);
     }
     if (sid == 0x80000400u || sid == 0x80000480u) {
         return sif_memcard_rpc(rpc_number, send, send_size, reply);
@@ -1386,15 +2088,46 @@ u32 System::sif_iop_rpc_call(u32 sid, u32 rpc_number, const u8* send, u32 send_s
     if (sid == 0x00001234u && (rpc_number == 2u || rpc_number == 11u || (rpc_number >= 400u && rpc_number <= 405u))) {
         return sif_soundsys_rpc(rpc_number, send, send_size, reply);
     }
+    if (sid == 0x80000001u && rpc_number == 255u) {
+        // FILEIO version handshake: returns the four-character IOP version. Extended
+        // clients also pass the EE address of their completion block in the request.
+        if (send && send_size >= 4) {
+            u32 addr = get_u32(send, send_size, 0) & 0x01FFFFFFu;
+            if (addr >= 0x100000u && addr < kRamSize) {
+                sif.fileio_completion = addr;
+                logf("[fileio] completion block @ %08x\n", addr);
+            }
+        }
+        reply.insert(reply.end(), sif.iop_version, sif.iop_version + 4);
+        return 1;
+    }
+    if (sid == 0x80000001u) {
+        // Extended async FILEIO packets are wider than the standard synchronous argument
+        // structs (open 0x418 vs 0x110, close 0x14 vs 4, read 0x20 vs 0x10, lseek 0x1c vs 0xc).
+        const bool custom = (rpc_number == 0u && send_size > 0x110u) ||
+                            (rpc_number == 1u && send_size >= 0x14u) ||
+                            (rpc_number == 2u && send_size >= 0x20u) ||
+                            (rpc_number == 4u && send_size >= 0x1cu);
+        if (custom) return fileio_rpc_custom(rpc_number, send, send_size, reply);
+    }
     if (sid == 0x80000006u && rpc_number == 255u) {
         // IOP firmware version as four ASCII characters ("2800" = IOPRP280.IMG).
-        const char ver[4] = {'2', '8', '0', '0'};
-        reply.insert(reply.end(), ver, ver + 4);
+        reply.insert(reply.end(), sif.iop_version, sif.iop_version + 4);
         return 1;
     }
     if (sid == 0x80000006u && rpc_number == 0u) {
-        // LOADFILE module load: reply is _lf_module_load_arg's {result, modres}.
-        put_u32(reply, 0u);
+        // LOADFILE module load: _lf_module_load_arg has the path at +8; reply is
+        // {result (module ID), modres}. IOP modules are synthetic, so loading always
+        // succeeds and returns a positive ID.
+        std::string mod;
+        for (u32 i = 0; send && i < send_size && i < 0x100u; i++) {
+            char ch = (char)send[8 + i];
+            if (!ch) break;
+            mod.push_back(ch);
+        }
+        u32 id = sif.next_module_id++;
+        logf("[sif] LOADFILE module \"%s\" -> id=%u\n", mod.c_str(), id);
+        put_u32(reply, id);
         put_u32(reply, 0u);
         return 1;
     }
@@ -1666,6 +2399,25 @@ void System::sif_iop_receive(u32 src, u32 dst, u32 size, u32 attr) {
             arg.push_back(ch);
         }
         logf("[sif] IOP reset arg=\"%s\" mode=%u\n", arg.c_str(), mode);
+        // The LOADFILE version is the four-character version of the reset image:
+        // IOPRP242.IMG -> "2420", IOPRP280.IMG -> "2800".
+        {
+            std::string low = arg;
+            for (char& ch : low) ch = (char)std::tolower((unsigned char)ch);
+            const size_t p = low.find("ioprp");
+            if (p != std::string::npos) {
+                size_t d = p + 5;
+                if (d + 3 <= low.size() && std::isdigit((unsigned char)low[d]) &&
+                    std::isdigit((unsigned char)low[d + 1]) && std::isdigit((unsigned char)low[d + 2])) {
+                    sif.iop_version[0] = arg[d];
+                    sif.iop_version[1] = arg[d + 1];
+                    sif.iop_version[2] = arg[d + 2];
+                    sif.iop_version[3] = '0';
+                    sif.iop_version[4] = 0;
+                    logf("[sif] IOP version -> \"%s\"\n", sif.iop_version);
+                }
+            }
+        }
         sif.rpc_servers.clear();
         sif.tx_queue.clear();
         sif.pfs_state = 0;
@@ -1674,7 +2426,11 @@ void System::sif_iop_receive(u32 src, u32 dst, u32 size, u32 attr) {
         sif.pfs_pack_path.clear();
         sif.iop_packs.clear();
         sif.snd = {};
+        sif.dare = Sif::DareState{};
         sif.ee_pktbuf = 0;
+        sif.fileio_completion = 0;
+        sif.fileio_fds.clear();
+        sif.fileio_pending.clear();
         sif.iop_reset_pending = true;
     } else {
         logf("[sif] unhandled EE->IOP cmd cid=%08x\n", cid);
@@ -1714,7 +2470,7 @@ void System::start_main(u32 pc, u32 gp, u32 sp, u32 a0) {
     exit_code = 0;
     in_irq = false;
     idle = false;
-    irq_saved.clear();
+    irq_frames.clear();
     next_thread_id = 2;
     stack_alloc = kRamEnd - 0x40000u;
     heap_end = 0;
@@ -1804,16 +2560,19 @@ void System::idle_tick() {
         return;
     }
     // The idle context always has interrupts enabled; restore the stale thread's COP0
-    // Status bits when the handler saves its context.
+    // Status bits when the handler saves its context. Since no guest code was running
+    // to poll the flag, deliver the event without the usual INTC latency.
     u32 orig = cpu.cop0[12];
-    cpu.cop0[12] = orig | 0x10001u;
+    cpu.cop0[12] = orig | 0x10C01u;  // IE, EIE, IM2 (INTC), IM3 (DMAC)
+    intc_delay = 0;
     check_irq(cpu);
-    if (in_irq && !irq_saved.empty()) irq_saved.back().cop0[12] = orig;
+    if (in_irq && !irq_frames.empty()) irq_frames.back().saved.cop0[12] = orig;
     else cpu.cop0[12] = orig;
 }
 
 void System::run_slice() {
     if (exit_requested || halt_cpu) return;
+    fileio_process_pending();
     pfs_process_pending();
     if (cpu.stop) {
         handle_stop();
@@ -1847,6 +2606,10 @@ void System::run_slice() {
     {
         for (u32 i = 0; i < budget && !c.stop; i++) {
             ee_step(c);
+            if (intc_delay && --intc_delay == 0 && !c.stop) {
+                check_irq(c);
+                if (in_irq) break;
+            }
         }
     }
 
@@ -2079,7 +2842,7 @@ void System::syscall(EeCpu& c) {
     syscall_counts[call]++;
     if (in_irq && call != 0x05u)
         logf("[irq-sys] call=%02x thr=%u pc=%08x ra=%08x a0=%08x a1=%08x saved=%u\n",
-             call, current_thread, c.stop_pc, gpr32(c, 31), a0, a1, (u32)irq_saved.size());
+             call, current_thread, c.stop_pc, gpr32(c, 31), a0, a1, (u32)irq_frames.size());
     if (trace_limit) {
         trace_limit--;
         logf("[sys] %02x a0=%08x a1=%08x a2=%08x a3=%08x pc=%08x ra=%08x v0=%08x\n",
@@ -2130,22 +2893,42 @@ void System::syscall(EeCpu& c) {
             exit_requested = true;
             halt_cpu = true;
             break;
-        case 0x05: {  // ExceptionEpilogue / RFU005: return from an HLE interrupt handler
-            logf("[irq] syscall 05 from pc=%08x ra=%08x saved=%u in_irq=%d d_stat=%08x\n",
-                 c.stop_pc, gpr32(c, 31), (u32)irq_saved.size(), in_irq ? 1 : 0, d_stat);
-            if (!irq_saved.empty()) {
-                EeCpu saved = irq_saved.back();
-                irq_saved.pop_back();
-                i_stat &= ~irq_ack_bit;
-                if (irq_ack_dmac != 0xFFFFFFFFu) {
-                    d_stat &= ~(1u << (irq_ack_dmac & 31));
-                    irq_ack_dmac = 0xFFFFFFFFu;
+        case 0x05: {  // ExceptionEpilogue: return from (or chain) a guest interrupt handler
+            logf("[irq] syscall 05 from pc=%08x ra=%08x frames=%u in_irq=%d d_stat=%08x\n",
+                 c.stop_pc, gpr32(c, 31), (u32)irq_frames.size(), in_irq ? 1 : 0, d_stat);
+            if (!irq_frames.empty()) {
+                IrqFrame frame = irq_frames.back();
+                irq_frames.pop_back();
+                const s32 ret = (s32)gpr32(c, 2);
+                if (ret >= 0) {
+                    // Non-negative return continues the handler chain for the same cause.
+                    size_t next_idx = 0;
+                    IntcHandler* next = find_irq_handler(frame.dmac, frame.cause, frame.last_handler_id, next_idx);
+                    if (next) {
+                        frame.last_handler_id = next->id;
+                        irq_frames.push_back(frame);
+                        in_irq = true;
+                        logf("[irq] chain %s %u -> handler=%08x (id=%u)\n",
+                             frame.dmac ? "dmac" : "intc", frame.cause, next->fn, next->id);
+                        c.stop = 0;
+                        c.stop_pc = 0;
+                        c.branch_pending = 0;
+                        c.branch_flag = 0;
+                        set_gpr32(c, 4, frame.cause);
+                        set_gpr32(c, 5, next->arg);
+                        set_gpr32(c, 28, next->gp);
+                        set_gpr32(c, 31, irq_return_addr);
+                        c.pc = next->fn;
+                        break;
+                    }
                 }
-                cpu = saved;
+                // Last handler (or negative return): restore the interrupted context.
+                cpu = frame.saved;
                 cpu.sys = this;
                 cpu.stop = 0;
+                cpu.stop_pc = 0;
                 cpu.slice_left = 0;
-                in_irq = !irq_saved.empty();
+                in_irq = !irq_frames.empty();
                 logf("[irq] return to pc=%08x ra=%08x in_irq=%d d_stat=%08x\n",
                      cpu.pc, gpr32(cpu, 31), in_irq ? 1 : 0, d_stat);
                 // Returning from an interrupt makes woken threads runnable.
@@ -2207,54 +2990,52 @@ void System::syscall(EeCpu& c) {
             break;
         case 0x0B: case 0x0C: break;
         case 0x0D: case 0x0E: case 0x0F: break;
-        case 0x10: {  // AddIntcHandler(cause, handler, next[, arg, flag])
+        case 0x10: case 0x12: {  // AddIntcHandler / AddDmacHandler(cause, handler, next, arg, flag)
+            const bool dmac = (call == 0x12);
+            logf("[intc] Add%sHandler cause=%u handler=%08x next=%08x arg=%08x gp=%08x pc=%08x ra=%08x\n",
+                 dmac ? "Dmac" : "Intc", a0 & 31, a1, a2, gpr32(c, 8), gpr32(c, 28),
+                 c.stop_pc, gpr32(c, 31));
             IntcHandler h;
             h.fn = a1;
             h.cause = a0 & 31;
             h.arg = gpr32(c, 8);
+            h.gp = gpr32(c, 28);
             h.flag = gpr32(c, 9);
             h.used = true;
-            h.dmac = false;
+            h.dmac = dmac;
             h.enabled = true;
             h.id = 1;
             for (auto& e : handlers) if (e.id >= h.id) h.id = e.id + 1;
-            handlers.push_back(h);
-            set_gpr32(c, 2, h.id);
-            break;
-        }
-        case 0x11: {  // RemoveIntcHandler(cause, id)
-            s32 res = -1;
-            for (size_t i = 0; i < handlers.size(); i++) {
-                if (handlers[i].used && !handlers[i].dmac && handlers[i].cause == (a0 & 31) && handlers[i].id == a1) {
-                    handlers[i].used = false;
-                    res = 0;
-                    break;
+            // Handler queue order: next == 0 pushes to the front, next == -1 (0xFFFF_FFFF)
+            // pushes to the back, any other value inserts before that handler ID.
+            if (a2 == 0) {
+                handlers.insert(handlers.begin(), h);
+            } else if ((s32)a2 == -1) {
+                handlers.push_back(h);
+            } else {
+                size_t pos = handlers.size();
+                for (size_t i = 0; i < handlers.size(); i++) {
+                    if (handlers[i].used && handlers[i].id == a2 && handlers[i].dmac == dmac) {
+                        pos = i;
+                        break;
+                    }
                 }
+                handlers.insert(handlers.begin() + (ptrdiff_t)pos, h);
             }
-            set_gpr32(c, 2, (u32)res);
-            break;
-        }
-        case 0x12: {  // AddDmacHandler(channel, handler, next[, arg, flag])
-            IntcHandler h;
-            h.fn = a1;
-            h.cause = a0 & 31;
-            h.arg = gpr32(c, 8);
-            h.flag = gpr32(c, 9);
-            h.used = true;
-            h.dmac = true;
-            h.enabled = true;
-            h.id = 1;
-            for (auto& e : handlers) if (e.id >= h.id) h.id = e.id + 1;
-            handlers.push_back(h);
             set_gpr32(c, 2, h.id);
             break;
         }
-        case 0x13: {  // RemoveDmacHandler(channel, id)
+        case 0x11: case 0x13: {  // RemoveIntcHandler / RemoveDmacHandler(cause, id)
+            const bool dmac = (call == 0x13);
             s32 res = -1;
-            for (size_t i = 0; i < handlers.size(); i++) {
-                if (handlers[i].used && handlers[i].dmac && handlers[i].cause == (a0 & 31) && handlers[i].id == a1) {
-                    handlers[i].used = false;
-                    res = 0;
+            for (auto& h : handlers) {
+                if (h.used && h.dmac == dmac && h.cause == (a0 & 31) && h.id == a1) {
+                    h.used = false;
+                    // The kernel returns the number of handlers still registered for the cause.
+                    s32 remain = 0;
+                    for (auto& e : handlers)
+                        if (e.used && e.dmac == dmac && e.cause == (a0 & 31)) remain++;
+                    res = remain;
                     break;
                 }
             }
@@ -2264,6 +3045,7 @@ void System::syscall(EeCpu& c) {
         case 0x14: case 0x1A: {  // _EnableIntc / _iEnableIntc
             u32 bit = 1u << (a0 & 31);
             bool was = (i_mask & bit) != 0;
+            logf("[intc] EnableIntc %u (was=%d) pc=%08x ra=%08x\n", a0 & 31, was ? 1 : 0, c.stop_pc, gpr32(c, 31));
             i_mask |= bit;
             set_gpr32(c, 2, was ? 0 : 1);
             break;
@@ -2271,6 +3053,7 @@ void System::syscall(EeCpu& c) {
         case 0x15: case 0x1B: {  // _DisableIntc / _iDisableIntc
             u32 bit = 1u << (a0 & 31);
             bool was = (i_mask & bit) != 0;
+            logf("[intc] DisableIntc %u (was=%d) pc=%08x ra=%08x\n", a0 & 31, was ? 1 : 0, c.stop_pc, gpr32(c, 31));
             i_mask &= ~bit;
             set_gpr32(c, 2, was ? 1 : 0);
             break;
@@ -2289,17 +3072,30 @@ void System::syscall(EeCpu& c) {
             set_gpr32(c, 2, was ? 1 : 0);
             break;
         }
-        case 0x5C: case 0x5D: case 0x5E: case 0x5F: {  // Enable/DisableIntcHandler / DmacHandler(id)
-            bool enable = (call == 0x5C || call == 0x5E);
+        case 0x5C: case 0x5D: case 0x5E: case 0x5F: {  // Enable/DisableIntcHandler / DmacHandler
+            const bool enable = (call == 0x5C || call == 0x5E);
+            const bool dmac = (call == 0x5E || call == 0x5F);
             s32 res = -1;
+            bool matched = false;
+            // The kernel API takes a handler ID; some SDK wrappers pass the cause value,
+            // so fall back to matching all handlers of that cause when no ID matches.
             for (auto& h : handlers) {
-                if (h.used && h.id == a0) {
+                if (h.used && h.dmac == dmac && h.id == a0) {
                     res = h.enabled ? 1 : 0;
                     h.enabled = enable;
+                    matched = true;
                     break;
                 }
             }
-            // Some callers pass cause instead of id for these; ignore cleanly.
+            if (!matched) {
+                for (auto& h : handlers) {
+                    if (h.used && h.dmac == dmac && h.cause == a0) {
+                        if (res < 0) res = h.enabled ? 1 : 0;
+                        h.enabled = enable;
+                        matched = true;
+                    }
+                }
+            }
             set_gpr32(c, 2, (u32)res);
             break;
         }
@@ -2680,7 +3476,7 @@ void System::syscall(EeCpu& c) {
             GuestThread* t = current();
             if (!t) { set_gpr32(c, 2, (u32)-1); break; }
             logf("[kernel] WaitSema(%u): thread %u blocks (in_irq=%d saved=%u idle=%d)\n",
-                 a0, t->id, in_irq ? 1 : 0, (u32)irq_saved.size(), idle ? 1 : 0);
+                 a0, t->id, in_irq ? 1 : 0, (u32)irq_frames.size(), idle ? 1 : 0);
             t->status = kThWait;
             t->wait_type = 2;
             t->wait_id = sm->id;

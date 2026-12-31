@@ -29,6 +29,9 @@ public:
     // `out` receives the bytes actually available (at most `size`).
     bool load_file_range(const std::string& path, u64 offset, u64 size, std::vector<u8>& out);
 
+    // Size of a regular file without loading its contents.
+    bool file_size(const std::string& path, u64& out);
+
     // Parse SYSTEM.CNF and return the BOOT2 path (e.g. "SLUS_123.45"), or empty.
     std::string boot_elf_path();
 
