@@ -69,50 +69,51 @@ static const u64 kSdrMask[8] = {
 constexpr u32 kFpuI = 0x00020000, kFpuD = 0x00010000, kFpuO = 0x00008000, kFpuU = 0x00004000;
 constexpr u32 kFltMax = 0x7F7FFFFF;
 
+// PS2 R5900 FPU flushes denormal inputs to signed zero and clamps exp=255 to +-Fmax.
+static inline f32 fp_in(u32 b) {
+    u32 e = b & 0x7F800000u;
+    if (e == 0) return fp_bits(b & 0x80000000u);
+    if (e == 0x7F800000u) return fp_bits((b & 0x80000000u) | kFltMax);
+    return fp_bits(b);
+}
 static inline u32 fp_fix(EeCpu& c, u32 r, u32 flags) {
-    if ((r & 0x7FFFFFFF) == 0x7F800000) {  // overflow to infinity -> +-Fmax
-        r = (r & 0x80000000) | kFltMax;
+    if ((r & 0x7F800000u) == 0x7F800000u) {  // overflow / Inf / NaN -> +-Fmax
+        r = (r & 0x80000000u) | kFltMax;
         c.fcr31 |= (flags & kFpuO) ? kFpuO : 0;
-    } else if ((r & 0x7F800000) == 0 && (r & 0x007FFFFF) != 0) {  // denormal -> signed zero
-        r &= 0x80000000;
+    } else if ((r & 0x7F800000u) == 0 && (r & 0x007FFFFFu) != 0) {  // denormal -> signed zero
+        r &= 0x80000000u;
         c.fcr31 |= kFpuU;
     }
     return r;
 }
 static u32 fp_add(EeCpu& c, u32 a, u32 b) {
-    f32 x = fp_bits(a), y = fp_bits(b);
-    return fp_fix(c, fp_to_bits(x + y), kFpuO);
+    return fp_fix(c, fp_to_bits(fp_in(a) + fp_in(b)), kFpuO);
 }
 static u32 fp_sub(EeCpu& c, u32 a, u32 b) {
-    f32 x = fp_bits(a), y = fp_bits(b);
-    return fp_fix(c, fp_to_bits(x - y), kFpuO);
+    return fp_fix(c, fp_to_bits(fp_in(a) - fp_in(b)), kFpuO);
 }
 static u32 fp_mul(EeCpu& c, u32 a, u32 b) {
-    f32 x = fp_bits(a), y = fp_bits(b);
-    return fp_fix(c, fp_to_bits(x * y), kFpuO);
+    return fp_fix(c, fp_to_bits(fp_in(a) * fp_in(b)), kFpuO);
 }
 static u32 fp_div(EeCpu& c, u32 a, u32 b) {
-    if ((b & 0x7F800000) == 0) {  // divide by zero / denormal
-        c.fcr31 |= kFpuD;
-        return ((a ^ b) & 0x80000000) | kFltMax;
+    if ((b & 0x7F800000u) == 0) {  // divide by zero / denormal
+        c.fcr31 |= ((a & 0x7F800000u) == 0) ? kFpuI : kFpuD;
+        return ((a ^ b) & 0x80000000u) | kFltMax;
     }
-    f32 x = fp_bits(a), y = fp_bits(b);
-    return fp_fix(c, fp_to_bits(x / y), kFpuO);
+    return fp_fix(c, fp_to_bits(fp_in(a) / fp_in(b)), kFpuO);
 }
-static u32 fp_sqrt(EeCpu& c, u32 a) {
-    if (a & 0x80000000) {
-        if ((a & 0x7FFFFFFF) != 0) { c.fcr31 |= kFpuI; return kFltMax; }
-        return 0x80000000;
+static u32 fp_sqrt(EeCpu& c, u32 b) {
+    if ((b & 0x7F800000u) == 0) return 0u;  // zero / denormal -> +0.0
+    if (b & 0x80000000u) c.fcr31 |= kFpuI;  // R5900 sets I and computes sqrt(|ft|)
+    return fp_fix(c, fp_to_bits(std::sqrt(std::fabs(fp_in(b)))), kFpuO);
+}
+static u32 fp_rsqrt(EeCpu& c, u32 a, u32 b) {
+    if ((b & 0x7F800000u) == 0) {  // denominator is zero / denormal
+        c.fcr31 |= ((a & 0x7F800000u) == 0) ? kFpuI : kFpuD;
+        return (a & 0x80000000u) | kFltMax;
     }
-    if (a == 0) return a;
-    f32 x = fp_bits(a);
-    return fp_fix(c, fp_to_bits(std::sqrt(x)), kFpuO);
-}
-static u32 fp_rsqrt(EeCpu& c, u32 a) {
-    if (a == 0) { c.fcr31 |= kFpuD; return kFltMax; }
-    if (a & 0x80000000) { c.fcr31 |= kFpuI; return kFltMax; }
-    f32 x = fp_bits(a);
-    return fp_fix(c, fp_to_bits(1.0f / std::sqrt(x)), kFpuO);
+    if (b & 0x80000000u) c.fcr31 |= kFpuI;  // R5900 sets I and computes fs / sqrt(|ft|)
+    return fp_fix(c, fp_to_bits(fp_in(a) / std::sqrt(std::fabs(fp_in(b)))), kFpuO);
 }
 static inline f32 fmax_arg(f32 a, f32 b) {
     // PS2 MAX.S/MIN.S returns the second operand when either is NaN.
@@ -123,16 +124,15 @@ static inline f32 fmin_arg(f32 a, f32 b) {
     if (std::isnan(a) || std::isnan(b)) return b;
     return a < b ? a : b;
 }
-static u32 fp_max(EeCpu& c, u32 a, u32 b) { return fp_to_bits(fmax_arg(fp_bits(a), fp_bits(b))); }
-static u32 fp_min(EeCpu& c, u32 a, u32 b) { return fp_to_bits(fmin_arg(fp_bits(a), fp_bits(b))); }
+static u32 fp_max(EeCpu& c, u32 a, u32 b) { (void)c; return fp_to_bits(fmax_arg(fp_in(a), fp_in(b))); }
+static u32 fp_min(EeCpu& c, u32 a, u32 b) { (void)c; return fp_to_bits(fmin_arg(fp_in(a), fp_in(b))); }
 
 static u32 cvt_w_s(EeCpu& c, u32 a) {
-    f32 f = fp_bits(a);
-    if (std::isnan(f)) { c.fcr31 |= kFpuI; return 0x7FFFFFFF; }
-    if (f > 2147483647.0f) return 0x7FFFFFFF;
-    if (f < -2147483648.0f) return 0x80000000;
-    // Round towards zero unless FCR31 rounding mode says otherwise (default: nearest).
-    return (u32)(s32)std::nearbyintf(f);
+    // R5900 EE FPU only supports round-toward-zero (truncation) and saturates at +-2^31.
+    (void)c;
+    if ((a & 0x7F800000u) >= 0x4F000000u)
+        return (a & 0x80000000u) ? 0x80000000u : 0x7FFFFFFFu;
+    return (u32)(s32)fp_in(a);
 }
 
 static void do_lwc1(EeCpu& c, u32 insn, u32 cur) {
@@ -152,25 +152,25 @@ static void cop1_s(EeCpu& c, u32 insn) {
         case 0x01: c.fpr[fd] = fp_sub(c, a, b); break;                       // SUB.S
         case 0x02: c.fpr[fd] = fp_mul(c, a, b); break;                       // MUL.S
         case 0x03: c.fpr[fd] = fp_div(c, a, b); break;                       // DIV.S
-        case 0x04: c.fpr[fd] = fp_sqrt(c, a); break;                         // SQRT.S
+        case 0x04: c.fpr[fd] = fp_sqrt(c, b); break;                         // SQRT.S fd, ft
         case 0x05: c.fpr[fd] = a & 0x7FFFFFFF; break;                        // ABS.S
         case 0x06: c.fpr[fd] = a; break;                                     // MOV.S
         case 0x07: c.fpr[fd] = a ^ 0x80000000; break;                        // NEG.S
-        case 0x16: c.fpr[fd] = fp_rsqrt(c, a); break;                        // RSQRT.S
+        case 0x16: c.fpr[fd] = fp_rsqrt(c, a, b); break;                     // RSQRT.S fd, fs, ft
         case 0x18: c.fpu_acc = fp_add(c, a, b); break;                       // ADDA.S
         case 0x19: c.fpu_acc = fp_sub(c, a, b); break;                       // SUBA.S
         case 0x1A: c.fpu_acc = fp_mul(c, a, b); break;                       // MULA.S
-        case 0x1C: c.fpr[fd] = fp_add(c, fp_mul(c, a, b), c.fpu_acc); break; // MADD.S
-        case 0x1D: c.fpr[fd] = fp_sub(c, fp_mul(c, a, b), c.fpu_acc); break; // MSUB.S
-        case 0x1E: c.fpu_acc = fp_add(c, fp_mul(c, a, b), c.fpu_acc); break; // MADDA.S
-        case 0x1F: c.fpu_acc = fp_sub(c, fp_mul(c, a, b), c.fpu_acc); break; // MSUBA.S
+        case 0x1C: c.fpr[fd] = fp_add(c, c.fpu_acc, fp_mul(c, a, b)); break; // MADD.S
+        case 0x1D: c.fpr[fd] = fp_sub(c, c.fpu_acc, fp_mul(c, a, b)); break; // MSUB.S: ACC - fs*ft
+        case 0x1E: c.fpu_acc = fp_add(c, c.fpu_acc, fp_mul(c, a, b)); break; // MADDA.S
+        case 0x1F: c.fpu_acc = fp_sub(c, c.fpu_acc, fp_mul(c, a, b)); break; // MSUBA.S: ACC - fs*ft
         case 0x24: c.fpr[fd] = cvt_w_s(c, a); break;                         // CVT.W.S
         case 0x28: c.fpr[fd] = fp_max(c, a, b); break;                       // MAX.S
         case 0x29: c.fpr[fd] = fp_min(c, a, b); break;                       // MIN.S
         case 0x30: fp_set_cond(c, false); break;                             // C.F.S
-        case 0x32: fp_set_cond(c, fp_bits(a) == fp_bits(b)); break;          // C.EQ.S
-        case 0x34: fp_set_cond(c, fp_bits(a) < fp_bits(b)); break;           // C.LT.S
-        case 0x36: fp_set_cond(c, fp_bits(a) <= fp_bits(b)); break;          // C.LE.S
+        case 0x32: fp_set_cond(c, fp_in(a) == fp_in(b)); break;              // C.EQ.S
+        case 0x34: fp_set_cond(c, fp_in(a) < fp_in(b)); break;               // C.LT.S
+        case 0x36: fp_set_cond(c, fp_in(a) <= fp_in(b)); break;              // C.LE.S
         default: c.sys->logf("[ee] unknown COP1.S funct %02x at %08x\n", fn, c.pc); break;
     }
 }
@@ -188,10 +188,11 @@ static void do_cop0(EeCpu& c, u32 insn, u32 cur, Flow& f) {
     u32 rs = EE_RS(insn), rt = EE_RT(insn), rd = EE_RD(insn);
     switch (rs) {
         case 0x00:  // MFC0
-            set_gpr32(c, rt, c.cop0[rd]);
+            set_gpr32(c, rt, (rd == 9 && c.sys) ? c.sys->cop0_count_read() : c.cop0[rd]);
             break;
         case 0x04:  // MTC0
             c.cop0[rd] = gpr32(c, rt);
+            if (rd == 9 && c.sys) c.sys->cop0_count_write(c.cop0[rd]);
             break;
         case 0x10: {  // CO=1
             u32 fn = EE_FN(insn);

@@ -1,11 +1,13 @@
 // Manta machine core: reset, memory-mapped I/O, interrupts/timers, and the
 // EE kernel HLE (cooperative threads, semaphores, syscalls).
 #include "system.h"
+#include "audio.h"
 #include "loader/elf.h"
 #include "pfs_pack.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -86,6 +88,8 @@ void System::reset() {
     for (auto& t : timers) t = EeTimer{};
     i_stat = i_mask = 0;
     counter = 0;
+    slice_cur_budget = 0;
+    cop0_count_bias = 0;
     for (auto& ch : dmac) ch = DmacChannel{};
     d_ctrl = d_stat = d_pcr = d_sqwc = d_rbsr = d_rbor = d_stadr = 0;
     d_enable_w = 0;
@@ -93,7 +97,11 @@ void System::reset() {
     gif_reset();
     ipu = Ipu{};
     gs_reset();
+    audio::reset();
+    audio_cycle_acc = 0;
     sif = Sif{};
+    sif.iop_ram.assign(Sif::kIopRamSize, 0);
+    audio::set_irq_callback([this](int core) { dare_mov_on_spu_irq(core); });
     pad = GuestPadState{};
     // The IOP has finished booting and initialized SIFCMD by the time a game runs.
     // Mirror what sif_cmd_init() waits for on SMFLAG (SIFINIT | CMDINIT | BOOTEND),
@@ -109,6 +117,7 @@ void System::reset() {
     threads.clear();
     semas.clear();
     handlers.clear();
+    memset(vcommon_handlers, 0, sizeof(vcommon_handlers));
     current_thread = 1;
     next_thread_id = 2;
     next_sema_id = 1;
@@ -511,6 +520,10 @@ void System::vblank() {
     gs.frame_count++;
     pad_update_all();
     soundsys_vblank();
+    audio_cycle_acc += vblank_period * 48000ull;
+    const int audio_frames = (int)(audio_cycle_acc / 147456000ull);
+    audio_cycle_acc %= 147456000ull;
+    if (audio_frames > 0) audio::render(audio_frames);
     gs.csr |= 0x08ull;  // VSINT flag
     intc_raise(2);      // VBLANK start
     intc_raise(3);      // VBLANK end
@@ -986,8 +999,8 @@ void System::pfs_process_pending() {
         }
         if (p.status == 0) {
             if (sif.pfs_state == 3 && sif.pfs_sd) {
-                // Mirrors PFS.IRX's rpc 0 notification to the EE-side audio server.
-                sif_iop_send_ee_call(sif.pfs_cd, sif.pfs_sd, sif.pfs_buf, 0u, {}, 1);
+                // Mirrors PFS.IRX's completion notification to the EE-side server.
+                sif_iop_send_ee_call(sif.pfs_cd, sif.pfs_sd, sif.pfs_buf, p.ee_rpc, {}, 1);
             } else {
                 logf("[pfs] read completed but client not bound (state=%d sd=%08x)\n",
                      sif.pfs_state, sif.pfs_sd);
@@ -1190,7 +1203,7 @@ u32 System::sif_pad_rpc(u32 sid, u32 rpc_number, const u8* send, u32 send_size,
         if (mode == 1) res = id;              // PAD_MODECURID
         else if (mode == 2) res = id;         // PAD_MODECUREXID
         else if (mode == 3) res = id != 0x41; // PAD_MODECUROFFS
-        else if (mode == 4) res = index == 0 ? 7 : (index == 1 ? 4 : 0);  // PAD_MODETABLE
+        else if (mode == 4) res = index == 0 ? 4 : (index == 1 ? 7 : 0);  // PAD_MODETABLE (0=digital 4, 1=analog 7)
         set(5, res);
         logf("[pad] info_mode mode=%u index=%u -> %08x\n", mode, index, res);
         break;
@@ -2243,25 +2256,37 @@ u32 System::sif_soundsys_rpc(u32 rpc_number, const u8* send, u32 send_size, std:
             put_u32(reply, kRing + align_up(get_u32(send, send_size, 0), 64));
             break;
         case 402: {
+            const u32 ch = get_u32(send, send_size, 0) & 1u;
             const u32 mode = get_u32(send, send_size, 4);
+            const u32 addr = get_u32(send, send_size, 8);
+            const u32 size = get_u32(send, send_size, 12);
+            const u32 start = get_u32(send, send_size, 16);
             if ((mode & kModeMask) == kModeStop && !(mode & kModeLoop)) {
                 sd.playing = false;
+                audio::sd_block_trans((int)ch, (u16)mode, sif.iop_ram.data(), Sif::kIopRamMask, 0, 0, 0);
             } else {
-                sd.base = get_u32(send, send_size, 8);
-                sd.size = get_u32(send, send_size, 12);
-                const u32 start = get_u32(send, send_size, 16);
+                sd.base = addr;
+                sd.size = size;
                 sd.start = (mode & kModeMask) == 3u && start >= sd.base ? start - sd.base : 0;
                 sd.since = counter;
                 sd.playing = sd.size != 0;
+                audio::sd_block_trans((int)ch, (u16)mode, sif.iop_ram.data(), Sif::kIopRamMask,
+                                      sd.base, sd.size, start);
             }
             put_u32(reply, 0);
             break;
         }
         case 404: {
-            u32 pos = 0;
-            if (sd.playing)
-                pos = (u32)((sd.start + (counter - sd.since) * kBytesPerVblank / vblank_period) % sd.size) & ~63u;
-            put_u32(reply, sd.base + pos);
+            const u32 ch = get_u32(send, send_size, 0) & 1u;
+            u32 status = audio::sd_block_trans_status((int)ch);
+            if (status) {
+                put_u32(reply, status & 0x00FFFFFFu);
+            } else {
+                u32 pos = 0;
+                if (sd.playing)
+                    pos = (u32)((sd.start + (counter - sd.since) * kBytesPerVblank / vblank_period) % sd.size) & ~63u;
+                put_u32(reply, sd.base + pos);
+            }
             break;
         }
         default: break;  // zero-filled reply
@@ -2667,6 +2692,523 @@ bool System::dare_load_image(const std::string& raw_path) {
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Universal Sony SDRDRV (libsd RPC, SID 0x80000701) backed by software SPU2
+// ---------------------------------------------------------------------------------------------
+u32 System::sif_sdr_rpc(u32 rpc_number, const u8* send, u32 send_size, std::vector<u8>& reply) {
+    reply.clear();
+    if (sif.iop_ram.size() != Sif::kIopRamSize) sif.iop_ram.assign(Sif::kIopRamSize, 0);
+    // SDRDRV RPC layout: w[0] is internal client header, arguments start at w[1] (offset 4).
+    auto arg = [&](u32 idx) -> u32 { return get_u32(send, send_size, idx * 4u); };
+    const u32 fn = rpc_number & 0xFFF0u;
+    u32 ret = 0;
+    switch (fn) {
+    case 0x8000:  // rSdInit(flag)
+        audio::sd_init((int)arg(1));
+        break;
+    case 0x8010:  // rSdSetParam(entry, value)
+        audio::sd_set_param((u16)arg(1), (u16)arg(2));
+        break;
+    case 0x8020:  // rSdGetParam(entry)
+        ret = audio::sd_get_param((u16)arg(1));
+        break;
+    case 0x8030:  // rSdSetSwitch(entry, value)
+        audio::sd_set_switch((u16)arg(1), arg(2));
+        break;
+    case 0x8040:  // rSdGetSwitch(entry)
+        ret = audio::sd_get_switch((u16)arg(1));
+        break;
+    case 0x8050:  // rSdSetAddr(entry, value)
+        audio::sd_set_addr((u16)arg(1), arg(2));
+        break;
+    case 0x8060:  // rSdGetAddr(entry)
+        ret = audio::sd_get_addr((u16)arg(1));
+        break;
+    case 0x8070:  // rSdSetCoreAttr(entry, value)
+        audio::sd_set_core_attr((u16)arg(1), (u16)arg(2));
+        break;
+    case 0x8080:  // rSdGetCoreAttr(entry)
+        ret = audio::sd_get_core_attr((u16)arg(1));
+        break;
+    case 0x80B0:  // rSdProcBatch(batch_iop_addr, rets_ee_addr, num)
+    case 0x80C0: {
+        const u32 batch_addr = arg(1);
+        const u32 rets_ee = arg(2);
+        const u32 num = std::min<u32>(arg(3), 1024u);
+        std::vector<u8> tmp(num * 8u, 0);
+        for (u32 i = 0; i < num * 8u; i++) tmp[i] = sif.iop_ram[(batch_addr + i) & Sif::kIopRamMask];
+        std::vector<u32> rets(num, 0);
+        ret = audio::sd_proc_batch(tmp.data(), num, sif.iop_ram.data(), Sif::kIopRamMask, rets.data());
+        if (rets_ee) {
+            for (u32 i = 0; i < num; i++) bus.write32(rets_ee + i * 4u, rets[i]);
+        }
+        break;
+    }
+    case 0x80D0: {  // rSdVoiceTrans(ch, mode, iop_addr, spu_addr, size)
+        const int ch = (int)(arg(1) & 1u);
+        const u16 mode = (u16)arg(2);
+        const u32 iop_addr = arg(3);
+        const u32 spu_addr = arg(4);
+        const u32 sz = arg(5);
+        ret = audio::sd_voice_trans(ch, mode, sif.iop_ram.data(), Sif::kIopRamMask, iop_addr, spu_addr, sz);
+        break;
+    }
+    case 0x80E0: {  // rSdBlockTrans(ch, mode, iop_addr, size, start_addr)
+        const int ch = (int)(arg(1) & 1u);
+        const u16 mode = (u16)arg(2);
+        const u32 iop_addr = arg(3);
+        const u32 sz = arg(4);
+        const u32 start_addr = arg(5);
+        ret = (u32)audio::sd_block_trans(ch, mode, sif.iop_ram.data(), Sif::kIopRamMask,
+                                         iop_addr, sz, start_addr);
+        break;
+    }
+    case 0x80F0:  // rSdVoiceTransStatus(ch, flag) -> 1 (transfer complete)
+        ret = 1u;
+        break;
+    case 0x8100:  // rSdBlockTransStatus(ch, flag)
+        ret = audio::sd_block_trans_status((int)(arg(1) & 1u));
+        break;
+    default:
+        break;
+    }
+    put_u32(reply, ret);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// DARE_RE.IRX movie player (ssMov*) & SFX/stream voice stack (backed by audio::sd_*)
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+u16 dare_db_to_linear(s32 db_16_16) {
+    // 0 dB (0) -> 0x3FFF; <= -96 dB -> 0.
+    if (db_16_16 >= 0) return 0x3FFFu;
+    const double db = (double)db_16_16 / 65536.0;
+    if (db <= -96.0) return 0u;
+    const double lin = std::pow(10.0, db / 20.0) * 16383.0;
+    return (u16)std::clamp((int)std::lround(lin), 0, 0x3FFF);
+}
+
+void dare_apply_param(Sif::DareVoice& v, const u8* param) {
+    if (!param) return;
+    auto rd32 = [](const u8* p, u32 o) -> u32 {
+        return (u32)p[o] | ((u32)p[o + 1] << 8) | ((u32)p[o + 2] << 16) | ((u32)p[o + 3] << 24);
+    };
+    const u32 pitch_mul = rd32(param, 0x00);
+    const s32 vol_db = (s32)rd32(param, 0x04);
+    const u8 pan = param[0x08];
+    const u8 direct_lr = param[0x10];
+    u16 vl = 0x3FFFu, vr = 0x3FFFu;
+    if (direct_lr) {
+        vl = (u16)std::min<u32>(rd32(param, 0x14), 0x3FFFu);
+        vr = (u16)std::min<u32>(rd32(param, 0x18), 0x3FFFu);
+    } else {
+        const u16 lin = dare_db_to_linear(vol_db);
+        // Pan: 0 = hard left, 64 = center, 127 = hard right (clamp gracefully for 0..255).
+        const double pf = (pan <= 127) ? ((double)pan / 127.0) : ((double)pan / 255.0);
+        const double gl = std::min(1.0, 2.0 * (1.0 - pf));
+        const double gr = std::min(1.0, 2.0 * pf);
+        vl = (u16)std::clamp((int)std::lround((double)lin * gl), 0, 0x3FFF);
+        vr = (u16)std::clamp((int)std::lround((double)lin * gr), 0, 0x3FFF);
+    }
+    const u64 p64 = ((u64)pitch_mul * (u64)v.base_pitch) >> 20;  // (16.16 * base) >> 16 >> 4
+    const u16 pitch = (u16)std::clamp<u64>(p64 ? p64 : 0x1000u, 1u, 0x3FFFu);
+    v.last_pitch = pitch;
+    for (u32 ch = 0; ch < v.channels && ch < 2u; ++ch) {
+        if (v.hw_voice[ch] < 0) continue;
+        const u16 vc = (u16)((v.core & 1) | ((v.hw_voice[ch] & 0x1F) << 1));
+        audio::sd_set_param((u16)(0x0200u | vc), v.paused ? 0u : pitch);
+        if (v.channels == 2u) {
+            audio::sd_set_param((u16)(0x0000u | vc), ch == 0 ? vl : 0u);
+            audio::sd_set_param((u16)(0x0100u | vc), ch == 1 ? vr : 0u);
+        } else {
+            audio::sd_set_param((u16)(0x0000u | vc), vl);
+            audio::sd_set_param((u16)(0x0100u | vc), vr);
+        }
+    }
+}
+
+void dare_mark_invalid(Sif::DareState& d, u32 ee_id) {
+    if (d.invalid_reset) {
+        d.invalid_count = 0;
+        d.invalid_reset = false;
+    }
+    if (d.invalid_count < 24u) {
+        d.invalid_ids[d.invalid_count++] = ee_id;
+    }
+}
+
+}  // namespace
+
+void System::dare_mov_init() {
+    auto& m = sif.dare.mov;
+    m = Sif::DareMov{};
+    m.initialized = true;
+    logf("[dare] snd mov init\n");
+}
+
+void System::dare_mov_create(u32 size, u32 ring0, u32 ring1, u32 spu_size,
+                             u32 spu0, u32 spu1, s16 voice0, s16 voice1) {
+    auto& m = sif.dare.mov;
+    m.initialized = true;
+    m.size = size;
+    m.ring[0] = ring0;
+    m.ring[1] = ring1;
+    m.spu_size = spu_size;
+    m.chunk = spu_size >> 1;
+    m.spu[0] = spu0;
+    m.spu[1] = spu1;
+    m.voice[0] = voice0;
+    m.voice[1] = voice1;
+    m.volume = 0;
+    m.state = 0;
+    dare_mov_reset();
+    logf("[dare] mov create size=%x ring=%x/%x spu_size=%x spu=%x/%x voices=%d/%d\n",
+         size, ring0, ring1, spu_size, spu0, spu1, voice0, voice1);
+}
+
+void System::dare_mov_destroy() {
+    dare_mov_stop(0);
+    sif.dare.mov.initialized = false;
+}
+
+void System::dare_mov_reset() {
+    auto& m = sif.dare.mov;
+    m.spu_off = 0;
+    m.ring_off = 0;
+    m.irq_off = -1;
+    m.end = -1;
+    m.total_sent = 0;
+}
+
+void System::dare_mov_set_end(u32 end) {
+    sif.dare.mov.end = (s32)end;
+}
+
+void System::dare_mov_start(u32 pitch, u32 volume) {
+    auto& m = sif.dare.mov;
+    if (!m.initialized || m.state != 0 || !m.chunk || !m.size) return;
+    if (sif.iop_ram.size() != Sif::kIopRamSize) sif.iop_ram.assign(Sif::kIopRamSize, 0);
+    m.spu_off = 0;
+    m.ring_off = 0;
+    m.total_sent = 0;
+    m.volume = (s32)volume;
+
+    // Upload initial full double-buffer (2 halves = spu_size) from IOP ring into SPU2 RAM
+    // with hardware PS-ADPCM loop flags: half 0 starts with 6 then 2, half 1 has 2 ending with 3.
+    std::vector<u8> tmp(m.spu_size, 0);
+    for (int s = 0; s < 2; ++s) {
+        for (u32 i = 0; i < m.spu_size; ++i)
+            tmp[i] = sif.iop_ram[(m.ring[s] + (i % m.size)) & Sif::kIopRamMask];
+        for (u32 off = 0; off + 16u <= m.chunk; off += 16u)
+            tmp[off + 1u] = (off == 0) ? 6u : 2u;
+        for (u32 off = m.chunk; off + 16u <= m.spu_size; off += 16u)
+            tmp[off + 1u] = (off + 16u == m.spu_size) ? 3u : 2u;
+        audio::sd_set_addr((u16)(0x1E00u | (s & 1)), m.spu[s]);
+        audio::voice_transfer(s & 1, tmp.data(), m.spu_size);
+    }
+    m.ring_off = (m.spu_size) % m.size;
+    m.total_sent = m.spu_size;
+    m.spu_off = 0;
+    m.irq_off = (s32)m.chunk;
+
+    const u16 vol = (u16)std::min<u32>(volume, 0x3FFFu);
+    for (int s = 0; s < 2; ++s) {
+        const u16 vc = (u16)m.voice[s];
+        audio::sd_set_param((u16)(0x0200u | vc), (u16)(pitch & 0x3FFFu));
+        audio::sd_set_addr((u16)(0x2000u | vc), m.spu[s]);
+        audio::sd_set_param((u16)(0x0000u | vc), s == 0 ? vol : 0u);
+        audio::sd_set_param((u16)(0x0100u | vc), s == 1 ? vol : 0u);
+        audio::sd_set_param((u16)(0x0300u | vc), 0x000Fu);
+        audio::sd_set_param((u16)(0x0400u | vc), 0x1FC0u);
+    }
+    const int c0 = m.voice[0] & 1;
+    audio::sd_set_addr((u16)(0x1F00u | c0), m.spu[0] + (u32)m.irq_off);
+    audio::sd_set_core_attr((u16)(0x0004u | c0), 1u);  // IRQ enable
+
+    u32 kon[2] = {};
+    for (int s = 0; s < 2; ++s) {
+        const int c = m.voice[s] & 1;
+        const int v = (m.voice[s] >> 1) & 0x1F;
+        if (v < 24) kon[c] |= 1u << v;
+    }
+    for (int c = 0; c < 2; ++c)
+        if (kon[c]) audio::sd_set_switch((u16)(0x1500u | c), kon[c]);
+    m.state = 1;
+    m.kicks++;
+}
+
+void System::dare_mov_stop(u32 arg) {
+    (void)arg;
+    auto& m = sif.dare.mov;
+    if (!m.initialized) return;
+    const int c0 = m.voice[0] & 1;
+    audio::sd_set_core_attr((u16)(0x0004u | c0), 0u);
+    u32 koff[2] = {};
+    for (int s = 0; s < 2; ++s) {
+        const int c = m.voice[s] & 1;
+        const int v = (m.voice[s] >> 1) & 0x1F;
+        if (v < 24) koff[c] |= 1u << v;
+    }
+    for (int c = 0; c < 2; ++c)
+        if (koff[c]) audio::sd_set_switch((u16)(0x1600u | c), koff[c]);
+    m.state = 0;
+}
+
+void System::dare_mov_on_spu_irq(int core) {
+    auto& m = sif.dare.mov;
+    audio::sd_set_core_attr((u16)(0x0004u | (core & 1)), 0u);
+    if (!m.initialized || m.state != 1 || !m.chunk || !m.size) return;
+    if ((m.voice[0] & 1) != core) return;
+    m.irqs++;
+
+    const bool hit_end = (m.end >= 0 && m.ring_off <= (u32)m.end && (m.ring_off + m.chunk) >= (u32)m.end);
+    std::vector<u8> tmp(m.chunk, 0);
+    for (int s = 0; s < 2; ++s) {
+        for (u32 i = 0; i < m.chunk; ++i)
+            tmp[i] = sif.iop_ram[(m.ring[s] + ((m.ring_off + i) % m.size)) & Sif::kIopRamMask];
+        if (hit_end) {
+            for (u32 off = 0; off + 32u <= m.chunk; off += 16u) tmp[off + 1u] = 0u;
+            if (m.chunk >= 32u) tmp[m.chunk - 31u] = 1u;
+            if (m.chunk >= 16u) {
+                std::memset(tmp.data() + m.chunk - 16u, 0, 16u);
+                tmp[m.chunk - 15u] = 7u;
+            }
+        } else if (m.spu_off == 0) {
+            for (u32 off = 0; off + 16u <= m.chunk; off += 16u)
+                tmp[off + 1u] = (off == 0) ? 6u : 2u;
+        } else {
+            for (u32 off = 0; off + 16u <= m.chunk; off += 16u)
+                tmp[off + 1u] = (off + 16u == m.chunk) ? 3u : 2u;
+        }
+        audio::sd_set_addr((u16)(0x1E00u | (s & 1)), m.spu[s] + m.spu_off);
+        audio::voice_transfer(s & 1, tmp.data(), m.chunk);
+    }
+    m.ring_off = (m.ring_off + m.chunk) % m.size;
+    m.total_sent += m.chunk;
+    m.spu_off = (m.spu_off == 0) ? m.chunk : 0u;
+    if (hit_end) {
+        m.end = -1;
+        m.state = 0;
+        return;
+    }
+    m.irq_off = (m.spu_off == 0) ? (s32)m.chunk : 0;
+    audio::sd_set_addr((u16)(0x1F00u | core), m.spu[0] + (u32)m.irq_off);
+    audio::sd_set_core_attr((u16)(0x0004u | core), 1u);
+}
+
+void System::dare_exec_stack(const u8* send, u32 send_size) {
+    if (!send || send_size < 4u) return;
+    auto& d = sif.dare;
+    auto rd32 = [&](u32 off) -> u32 { return get_u32(send, send_size, off); };
+    auto find_voice = [&](u32 ee_id) -> Sif::DareVoice* {
+        for (auto& v : d.voices)
+            if (v.used && v.ee_id == ee_id) return &v;
+        return nullptr;
+    };
+    auto hw_voice_used = [&](int core, int hv) -> bool {
+        if (d.mov.initialized && d.mov.state != 0) {
+            for (int s = 0; s < 2; ++s)
+                if ((d.mov.voice[s] & 1) == core && ((d.mov.voice[s] >> 1) & 0x1F) == hv) return true;
+        }
+        for (const auto& v : d.voices) {
+            if (!v.used || v.core != core) continue;
+            for (u32 c = 0; c < v.channels && c < 2u; ++c)
+                if (v.hw_voice[c] == hv) return true;
+        }
+        return false;
+    };
+    auto release_voice = [&](Sif::DareVoice& v, bool mark_invalid) {
+        u32 koff = 0;
+        for (u32 c = 0; c < v.channels && c < 2u; ++c)
+            if (v.hw_voice[c] >= 0) koff |= 1u << v.hw_voice[c];
+        if (koff) audio::sd_set_switch((u16)(0x1600u | (v.core & 1)), koff);
+        const u32 id = v.ee_id;
+        v = Sif::DareVoice{};
+        if (mark_invalid) dare_mark_invalid(d, id);
+    };
+
+    u32 pos = 0;
+    while (pos + 4u <= send_size) {
+        const u32 cmd = rd32(pos);
+        pos += 4u;
+        if (cmd == 0u) break;
+        switch (cmd) {
+        case 1u: {  // SND_fn_vExecRequestPlay (0x3c bytes)
+            if (pos + 0x3cu > send_size) return;
+            const u32 ee_id = rd32(pos + 0x00);
+            const u32 flags = rd32(pos + 0x04);
+            const u32 base_pitch = rd32(pos + 0x0c);
+            const u32 channels = std::clamp<u32>(rd32(pos + 0x10), 1u, 2u);
+            const u32 sample_count = rd32(pos + 0x14);
+            const u32 spu_size = rd32(pos + 0x18);
+            const u32 spu_addr = rd32(pos + 0x1c);
+            const u8* param = send + pos + 0x20;
+            pos += 0x3cu;
+
+            // Find free slot and free SPU2 hardware voices on one core.
+            Sif::DareVoice* slot = nullptr;
+            for (auto& v : d.voices) if (!v.used) { slot = &v; break; }
+            int chosen_core = -1, hv[2] = {-1, -1};
+            if (slot) {
+                for (int core = 0; core < 2 && chosen_core < 0; ++core) {
+                    int found = 0;
+                    for (int h = 0; h < 24 && found < (int)channels; ++h) {
+                        if (!hw_voice_used(core, h)) hv[found++] = h;
+                    }
+                    if (found == (int)channels) chosen_core = core;
+                }
+            }
+            if (!slot || chosen_core < 0) {
+                dare_mark_invalid(d, ee_id);
+                break;
+            }
+            *slot = Sif::DareVoice{};
+            slot->used = true;
+            slot->ee_id = ee_id;
+            slot->flags = flags;
+            slot->base_pitch = base_pitch ? base_pitch : 0x10000u;
+            slot->channels = channels;
+            slot->sample_count = sample_count;
+            slot->spu_size = spu_size;
+            slot->spu_addr = spu_addr;
+            slot->core = chosen_core;
+            slot->hw_voice[0] = hv[0];
+            slot->hw_voice[1] = (channels == 2u) ? hv[1] : -1;
+
+            dare_apply_param(*slot, param);
+            u32 kon = 0;
+            for (u32 c = 0; c < channels; ++c) {
+                const u16 vc = (u16)((chosen_core & 1) | ((hv[c] & 0x1F) << 1));
+                const u32 addr = spu_addr + c * (spu_size >> 1);
+                audio::sd_set_addr((u16)(0x2000u | vc), addr);
+                audio::sd_set_param((u16)(0x0300u | vc), 0x000Fu);
+                audio::sd_set_param((u16)(0x0400u | vc), 0x1FC0u);
+                kon |= 1u << hv[c];
+            }
+            audio::sd_set_switch((u16)(0x1500u | (chosen_core & 1)), kon);
+            if (d.misc_logs < 48) {
+                d.misc_logs++;
+                logf("[dare] play ee_id=%08x spu=%06x size=%x ch=%u pitch=%x core=%d v=%d/%d\n",
+                     ee_id, spu_addr, spu_size, channels, base_pitch, chosen_core, hv[0], hv[1]);
+            }
+            break;
+        }
+        case 2u: {  // SND_fn_vExecRequestSetParam (0x20 bytes)
+            if (pos + 0x20u > send_size) return;
+            const u32 ee_id = rd32(pos);
+            const u8* param = send + pos + 4u;
+            pos += 0x20u;
+            if (auto* v = find_voice(ee_id)) {
+                if (!v->paused && !audio::voice_active(v->core, v->hw_voice[0]))
+                    release_voice(*v, true);
+                else
+                    dare_apply_param(*v, param);
+            }
+            break;
+        }
+        case 3u: {  // SND_fn_vExecRequestTestIsPlaying (4 bytes)
+            if (pos + 4u > send_size) return;
+            const u32 ee_id = rd32(pos);
+            pos += 4u;
+            if (auto* v = find_voice(ee_id)) {
+                if (!v->paused && !audio::voice_active(v->core, v->hw_voice[0]))
+                    release_voice(*v, true);
+            }
+            break;
+        }
+        case 4u: {  // SND_fn_vExecRequestStop (4 bytes)
+            if (pos + 4u > send_size) return;
+            const u32 ee_id = rd32(pos);
+            pos += 4u;
+            if (auto* v = find_voice(ee_id)) release_voice(*v, false);
+            break;
+        }
+        case 5u: {  // SND_fn_vExecRequestPauseOne (4 bytes)
+            if (pos + 4u > send_size) return;
+            const u32 ee_id = rd32(pos);
+            pos += 4u;
+            if (auto* v = find_voice(ee_id)) {
+                v->paused = true;
+                for (u32 c = 0; c < v->channels && c < 2u; ++c)
+                    if (v->hw_voice[c] >= 0)
+                        audio::sd_set_param((u16)(0x0200u | (v->core & 1) | ((v->hw_voice[c] & 0x1F) << 1)), 0u);
+            }
+            break;
+        }
+        case 6u: {  // SND_fn_vExecRequestResumeOne (4 bytes)
+            if (pos + 4u > send_size) return;
+            const u32 ee_id = rd32(pos);
+            pos += 4u;
+            if (auto* v = find_voice(ee_id)) {
+                v->paused = false;
+                for (u32 c = 0; c < v->channels && c < 2u; ++c)
+                    if (v->hw_voice[c] >= 0)
+                        audio::sd_set_param((u16)(0x0200u | (v->core & 1) | ((v->hw_voice[c] & 0x1F) << 1)), v->last_pitch);
+            }
+            break;
+        }
+        case 7u: {  // SND_fn_vExecRequestSetEffect (0x18 bytes)
+            if (pos + 0x18u > send_size) return;
+            pos += 0x18u;
+            break;
+        }
+        case 8u: {  // SND_fn_vExecRequestGetPos (4 bytes)
+            if (pos + 4u > send_size) return;
+            const u32 ee_id = rd32(pos);
+            pos += 4u;
+            if (auto* v = find_voice(ee_id)) v->report_pos = true;
+            break;
+        }
+        default:
+            return;
+        }
+    }
+}
+
+void System::dare_prepare_voices_data(std::vector<u8>& out) {
+    auto& d = sif.dare;
+    // Reap voices whose hardware SPU2 playback has ended since last poll.
+    for (auto& v : d.voices) {
+        if (v.used && !v.paused && v.hw_voice[0] >= 0 && !audio::voice_active(v.core, v.hw_voice[0])) {
+            const u32 id = v.ee_id;
+            v = Sif::DareVoice{};
+            dare_mark_invalid(d, id);
+        }
+    }
+    // Layout of g_stVoicesDataReturned (292 = 0x124 bytes):
+    //   +0x00: u32 num_invalid
+    //   +0x04..+0x63: u32 invalid_ids[24]
+    //   +0x64..+0x123: 24 x { u32 ee_id, u32 pos }
+    out.assign(0x124u, 0);
+    auto wr32 = [&](u32 off, u32 val) {
+        out[off + 0] = (u8)(val & 0xFFu);
+        out[off + 1] = (u8)((val >> 8) & 0xFFu);
+        out[off + 2] = (u8)((val >> 16) & 0xFFu);
+        out[off + 3] = (u8)((val >> 24) & 0xFFu);
+    };
+    const u32 ninv = std::min<u32>(d.invalid_count, 24u);
+    wr32(0x00, ninv);
+    for (u32 i = 0; i < ninv; ++i) wr32(0x04u + i * 4u, d.invalid_ids[i]);
+    d.invalid_reset = true;
+
+    u32 idx = 0;
+    for (const auto& v : d.voices) {
+        if (!v.used || idx >= 24u) continue;
+        wr32(0x64u + idx * 8u, v.ee_id);
+        if (v.report_pos && v.hw_voice[0] >= 0) {
+            const u32 nax = audio::voice_nax_bytes(v.core, v.hw_voice[0]);
+            const u32 ch_bytes = v.channels == 2u ? (v.spu_size >> 1) : v.spu_size;
+            u32 delta = (nax >= v.spu_addr) ? (nax - v.spu_addr) : 0u;
+            if (ch_bytes && delta > ch_bytes) delta = ch_bytes;
+            const u32 samples = (delta / 16u) * 28u;
+            wr32(0x68u + idx * 8u, samples);
+        }
+        idx++;
+    }
+}
+
 u32 System::sif_dare_rpc(u32 rpc_number, const u8* send, u32 send_size,
                          std::vector<u8>& reply) {
     reply.clear();
@@ -2676,36 +3218,47 @@ u32 System::sif_dare_rpc(u32 rpc_number, const u8* send, u32 send_size,
     // Direct handlers selected by SND_fn_pvRPC_IOPServerFunc for rpc numbers < 8.
     if (rpc_number < 0x10000u) {
         switch (rpc_number) {
-        case 0: {
+        case 0: {  // SND_fn_eInitSfx + version handshake
             char ver[9] = {};
             if (send) {
                 for (u32 i = 0; i < 8 && i < send_size && send[i]; i++) ver[i] = (char)send[i];
             }
+            audio::sd_init(0);
+            for (auto& v : d.voices) v = Sif::DareVoice{};
+            d.invalid_count = 0;
+            d.invalid_reset = false;
             logf("[dare] sound init version \"%s\"\n", ver);
-            reply.assign(64, 0);
             put_u32(reply, 1u);  // SND_E_INIT_OK
             return 1;
         }
-        case 1:
+        case 1:  // shutdown
+            for (auto& v : d.voices) {
+                if (v.used && v.hw_voice[0] >= 0) {
+                    u32 koff = 1u << v.hw_voice[0];
+                    if (v.channels == 2u && v.hw_voice[1] >= 0) koff |= 1u << v.hw_voice[1];
+                    audio::sd_set_switch((u16)(0x1600u | (v.core & 1)), koff);
+                }
+                v = Sif::DareVoice{};
+            }
             logf("[dare] sound shutdown\n");
             return 1;
-        case 2:
-            reply.assign(64, 0);
-            put_u32(reply, 0u);
+        case 2:  // SND_fn_lGetNbVoiceWishedSfx -> 24 voices
+            put_u32(reply, 24u);
             return 1;
-        case 3:
+        case 3:  // SND_fn_vPostInitEngineConfSfx
             logf("[dare] snd post-init conf %08x\n", rd(0));
             return 1;
-        case 4:
+        case 4:  // SND_fn_vPostDesInitEngineConfSfx
             return 1;
-        case 5:
-            reply.assign(64, 0);
-            put_u32(reply, 1u);
+        case 5:  // QueryMaxFreeMemSize -> 1 MiB
+            put_u32(reply, 0x00100000u);
             return 1;
-        case 6:
-            reply.assign(64, 0);
+        case 6:  // SND_fn_pstGetVoicesData (+ optional fn_vTransferStack)
+            dare_prepare_voices_data(reply);
+            if (send && send_size > 0) dare_exec_stack(send, send_size);
             return 1;
-        case 7:
+        case 7:  // fn_vTransferStack (no reply)
+            if (send && send_size > 0) dare_exec_stack(send, send_size);
             return 1;
         default:
             return 0;
@@ -2715,7 +3268,34 @@ u32 System::sif_dare_rpc(u32 rpc_number, const u8* send, u32 send_size,
     const u32 family = rpc_number & 0x0fff0000u;
     const u32 cmd = rpc_number & 0xffffu;
     if (family == 0x00010000u) {
-        // System helper commands (0x80010003..0x80010008). None returns data.
+        if (cmd == 0x0006u && send_size >= 16u) {
+            // Direct DI archive -> SPU2 RAM upload: {handle, offset, spu_addr, size}.
+            const u32 handle = rd(0), offset = rd(4), spu_addr = rd(8), size = rd(12);
+            if (d.loaded && handle >= 0x400u && (handle - 0x400u) < d.entries.size() && size > 0) {
+                const auto& e = d.entries[handle - 0x400u];
+                std::vector<u8> data;
+                if (dare_read_range(d.image_path, e.offset + (u64)offset, size, data)) {
+                    if (data.size() < size) data.resize(size, 0);
+                    audio::sd_set_addr(0x1E00u, spu_addr);
+                    audio::voice_transfer(0, data.data(), size);
+                    if (d.misc_logs < 32) {
+                        d.misc_logs++;
+                        logf("[dare] spu load \"%s\" off=%x -> spu=%06x size=%x\n",
+                             e.path.c_str(), offset, spu_addr, size);
+                    }
+                }
+            }
+            return 1;
+        }
+        if (cmd == 0x0008u && send_size >= 12u) {
+            // ssSysIOPToEE(ee_dst, iop_src, size).
+            const u32 ee_dst = rd(0), iop_src = rd(4), size = std::min<u32>(rd(8), 0x100000u);
+            if (sif.iop_ram.size() == Sif::kIopRamSize) {
+                for (u32 i = 0; i < size; ++i)
+                    bus.write8(ee_dst + i, sif.iop_ram[(iop_src + i) & Sif::kIopRamMask]);
+            }
+            return 1;
+        }
         if (d.misc_logs < 16) {
             d.misc_logs++;
             logf("[dare] sys cmd %04x send=%u arg0=%08x\n", cmd, send_size, rd(0));
@@ -2723,32 +3303,43 @@ u32 System::sif_dare_rpc(u32 rpc_number, const u8* send, u32 send_size,
         return (cmd >= 3u && cmd <= 8u) ? 1u : 0u;
     }
     if (family == 0x00040000u) {
-        // UbiSound / SPU movie-stream commands. Only 0x107 returns a word.
+        // UbiSound / SPU movie-stream commands (recv_snd_cmd).
         switch (cmd) {
-        case 0x0001: {
-            if (d.misc_logs < 16) {
-                d.misc_logs++;
-                logf("[dare] snd cmd 0001 arg=%08x\n", rd(0));
+        case 0x0001: {  // master volume (MVOLL/MVOLR on cores 0 and 1)
+            const u16 vol = (u16)(rd(0) & 0xFFFFu);
+            for (u16 c = 0; c < 2; ++c) {
+                audio::sd_set_param((u16)(0x0980u | c), vol);
+                audio::sd_set_param((u16)(0x0A80u | c), vol);
             }
             return 1;
         }
         case 0x0100:
-            logf("[dare] snd mov init\n");
+            dare_mov_init();
             return 1;
         case 0x0101:
-        case 0x0103:
-        case 0x0104:
-        case 0x0105:
-        case 0x0106:
-            if (d.misc_logs < 32) {
-                d.misc_logs++;
-                logf("[dare] snd mov cmd %04x send=%u arg0=%08x\n", cmd, send_size, rd(0));
+            if (send_size >= 28u) {
+                const u32 v01 = rd(24);
+                dare_mov_create(rd(0), rd(4), rd(8), rd(12), rd(16), rd(20),
+                                (s16)(v01 & 0xFFFFu), (s16)(v01 >> 16));
             }
             return 1;
         case 0x0102:
+            dare_mov_destroy();
+            return 1;
+        case 0x0103:
+            dare_mov_set_end(rd(0));
+            return 1;
+        case 0x0104:
+            dare_mov_start(rd(0), rd(4));
+            return 1;
+        case 0x0105:
+            dare_mov_stop(rd(0));
+            return 1;
+        case 0x0106:
+            dare_mov_reset();
             return 1;
         case 0x0107:
-            put_u32(reply, 0u);  // ssMovGetTotalSent
+            put_u32(reply, d.mov.total_sent);  // ssMovGetTotalSent
             return 1;
         default:
             logf("[dare] unhandled snd cmd %04x send=%u\n", cmd, send_size);
@@ -2931,6 +3522,9 @@ u32 System::sif_iop_rpc_call(u32 sid, u32 rpc_number, const u8* send, u32 send_s
     if (sid == 0x80000100u || sid == 0x80000101u) {
         return sif_pad_rpc(sid, rpc_number, send, send_size, reply);
     }
+    if (sid == 0x80000701u) {
+        return sif_sdr_rpc(rpc_number, send, send_size, reply);
+    }
     if (sid == 0x12345678u) {
         return sif_dare_rpc(rpc_number, send, send_size, reply);
     }
@@ -3055,6 +3649,20 @@ u32 System::sif_iop_rpc_call(u32 sid, u32 rpc_number, const u8* send, u32 send_s
         }
         return 0u;
     }
+    if (sid == 0x00000791u && rpc_number == 9u) {
+        // PFS.IRX bank/pack query/load notification: defer EE rpc 10 callback a few slices
+        // so the guest's submit path finishes clearing its completion flag first.
+        std::string p;
+        for (u32 i = 0; send && i < send_size && i < 0x40u && send[i]; i++) p.push_back((char)send[i]);
+        logf("[pfs] rpc 9 \"%s\"\n", p.c_str());
+        Sif::PendingPfsRead pend;
+        pend.ctrl = 0;
+        pend.status = 0;
+        pend.ee_rpc = 10u;
+        pend.delay = 4;
+        sif.pfs_pending.push_back(std::move(pend));
+        return 1u;
+    }
     if (sid == 0x00000791u && rpc_number == 0u) {
         // PFS.IRX read request. Request layout (0x70 bytes):
         //   +0x00 path[0x60], +0x5f priority, +0x60 EE control block ptr,
@@ -3157,13 +3765,24 @@ u32 System::sif_iop_rpc_call(u32 sid, u32 rpc_number, const u8* send, u32 send_s
 }
 
 void System::sif_iop_receive(u32 src, u32 dst, u32 size, u32 attr) {
-    // Transfers without SIF_DMA_ERT carry the extra data block of an RPC call (EE -> IOP).
+    // Transfers without SIF_DMA_ERT carry raw EE -> IOP memory copies (audio rings,
+    // ADPCM buffers, libsd batch data) as well as RPC extra payloads.
     if (!(attr & 0x40u)) {
-        if (size > 0 && size <= 0x100000u) {
-            sif.extra.resize(size);
-            for (u32 i = 0; i < size; i++) sif.extra[i] = bus.read8(src + i);
-            sif.extra_dst = dst;
-            sif.extra_size = size;
+        if (size > 0 && size <= 0x400000u) {
+            if (sif.iop_ram.size() != Sif::kIopRamSize) sif.iop_ram.assign(Sif::kIopRamSize, 0);
+            if (size <= 0x100000u) {
+                sif.extra.resize(size);
+                for (u32 i = 0; i < size; i++) {
+                    const u8 b = bus.read8(src + i);
+                    sif.extra[i] = b;
+                    sif.iop_ram[(dst + i) & Sif::kIopRamMask] = b;
+                }
+                sif.extra_dst = dst;
+                sif.extra_size = size;
+            } else {
+                for (u32 i = 0; i < size; i++)
+                    sif.iop_ram[(dst + i) & Sif::kIopRamMask] = bus.read8(src + i);
+            }
         }
         return;
     }
@@ -3318,6 +3937,9 @@ void System::sif_iop_receive(u32 src, u32 dst, u32 size, u32 attr) {
         sif.iop_packs.clear();
         sif.snd = {};
         sif.dare = Sif::DareState{};
+        audio::reset();
+        audio_cycle_acc = 0;
+        sif.iop_ram.assign(Sif::kIopRamSize, 0);
         sif.ee_pktbuf = 0;
         sif.fileio_completion = 0;
         sif.fileio_fds.clear();
@@ -3341,6 +3963,7 @@ void System::start_main(u32 pc, u32 gp, u32 sp, u32 a0) {
     // ExecPS2 starts a fresh program: user-installed interrupt handlers from the previous
     // program must not survive (their code/data may be gone). The kernel resets INTC state.
     handlers.clear();
+    memset(vcommon_handlers, 0, sizeof(vcommon_handlers));
     irq_frames.clear();
     in_irq = false;
     i_stat = 0;
@@ -3440,8 +4063,16 @@ void System::handle_stop() {
         // Treat BREAK as a debugger trap; continue after it.
     }
     if (stop & kStopTrap) {
-        logf("[ee] TRAP at %08x\n", stop_pc);
-        halt_cpu = true;
+        if (vcommon_handlers[13]) {
+            c.cop0[14] = stop_pc;                             // EPC = trapping instruction
+            c.cop0[12] |= 2u;                                 // EXL = 1
+            c.cop0[13] = (c.cop0[13] & ~0x7Cu) | (13u << 2);  // ExcCode = 13 (Trap)
+            c.branch_pending = 0;
+            c.pc = vcommon_handlers[13];
+        } else {
+            logf("[ee] TRAP at %08x\n", stop_pc);
+            halt_cpu = true;
+        }
     }
     if (stop & kStopHalt) {
         logf("[ee] CPU halted at %08x\n", stop_pc);
@@ -3504,6 +4135,8 @@ void System::run_slice() {
 
     EeCpu& c = cpu;
     u32 budget = slice_budget ? slice_budget : 0x4000;
+    slice_cur_budget = budget;
+    c.slice_left = budget;
 
 #if defined(__aarch64__) || defined(_M_ARM64)
     if (ee_jit_ready() && !c.stop) {
@@ -3517,6 +4150,7 @@ void System::run_slice() {
             if (left > budget) left = budget;
             for (u32 i = 0; i < left && !c.stop; i++) {
                 ee_step(c);
+                if (c.slice_left) c.slice_left--;
                 if (intc_delay && --intc_delay == 0 && !c.stop) {
                     check_irq(c);
                     if (in_irq) break;
@@ -3528,6 +4162,7 @@ void System::run_slice() {
     {
         for (u32 i = 0; i < budget && !c.stop; i++) {
             ee_step(c);
+            if (c.slice_left) c.slice_left--;
             if (intc_delay && --intc_delay == 0 && !c.stop) {
                 check_irq(c);
                 if (in_irq) break;
@@ -3536,6 +4171,8 @@ void System::run_slice() {
     }
 
     u32 executed = budget;
+    slice_cur_budget = 0;
+    c.slice_left = 0;
     insns_run += executed;
 
     if (c.stop) {
@@ -3922,7 +4559,18 @@ void System::syscall(EeCpu& c) {
             set_gpr32(c, 2, 1);
             break;
         case 0x0B: case 0x0C: break;
-        case 0x0D: case 0x0E: case 0x0F: break;
+        case 0x0D: case 0x0F: break;
+        case 0x0E: {  // SetVCommonHandler(cause, handler) -> previous handler
+            if (a0 < 16) {
+                const u32 old = vcommon_handlers[a0];
+                vcommon_handlers[a0] = a1;
+                logf("[kernel] SetVCommonHandler cause=%u handler=%08x (prev=%08x)\n", a0, a1, old);
+                set_gpr32(c, 2, old ? old : 0x80000080u);
+            } else {
+                set_gpr32(c, 2, 0);
+            }
+            break;
+        }
         case 0x10: case 0x12: {  // AddIntcHandler / AddDmacHandler(cause, handler, next, arg, flag)
             const bool dmac = (call == 0x12);
             logf("[intc] Add%sHandler cause=%u handler=%08x next=%08x arg=%08x gp=%08x pc=%08x ra=%08x\n",

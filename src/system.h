@@ -172,6 +172,7 @@ struct Sif {
         u32 ctrl = 0;
         u32 progress = 0;
         u32 status = 0;      // 0 on success, negative error code otherwise
+        u32 ee_rpc = 0;      // EE-side SID 0x791 RPC number to invoke on completion
         int delay = 2;
         u32 wait = 0;
         std::vector<u8> tail;
@@ -210,9 +211,10 @@ struct Sif {
     // An IOP reset command was received; the synthetic IOP finishes booting on the next
     // SMFLAG poll (the EE polls SMFLAG BOOTEND via SifIopSync right after SifIopReset).
     bool iop_reset_pending = false;
-    // Four-character IOP kernel version returned by LOADFILE RPC 0xFF ("2800" for
-    // IOPRP280.IMG, "2420" for IOPRP242.IMG). Games compare this to detect reboots.
-    char iop_version[5] = {'2', '8', '0', '0', 0};
+    // Four-character IOP kernel version returned by LOADFILE/FILEIO RPC 0xFF.
+    // A real PS2 BIOS ROM starts as "...." until the game reboots the IOP with
+    // an IOPRPxxx.IMG image (which updates this to e.g. "2800", "2420", "3000").
+    char iop_version[5] = {'.', '.', '.', '.', 0};
     // Synthetic module IDs handed out by LOADFILE module-load RPCs (real IOP IDs are > 0).
     u32 next_module_id = 1;
     // Synthetic IOP heap handed out by the system service SID 0x80000003 (rpc 1 alloc /
@@ -244,15 +246,47 @@ struct Sif {
         int delay = 2;
     };
     std::vector<PendingFileIo> fileio_pending;
+    static constexpr u32 kIopRamSize = 4u * 1024u * 1024u;
+    static constexpr u32 kIopRamMask = kIopRamSize - 1u;
+    std::vector<u8> iop_ram;  // 4 MB IOP RAM mirror for SIF DMA -> SPU2/AutoDMA/HLE drivers
+
     // Synthetic DARE_RE.IRX (SID 0x12345678): Ubisoft's combined DI archive loader and
     // sound RPC server. The DI archive index is parsed from the .IMG through the host
-    // file loaders; read requests copy archive ranges straight into EE RAM.
+    // file loaders; read requests copy archive ranges straight into EE RAM or SPU2 RAM.
     struct DareEntry {
         std::string path;       // normalized: uppercase, '\' separators, no leading '\'
         u32 flag = 0, type = 0;
         u32 zipped = 0, unzipped = 0;
         u64 offset = 0;
         u32 handle = 0;         // 0x400 + entry index
+    };
+    // DARE_RE.IRX movie audio player (ssMov* + SPU2 streaming).
+    struct DareMov {
+        bool initialized = false;
+        u32 size = 0, ring[2] = {}, spu_size = 0, chunk = 0, spu[2] = {};
+        s16 voice[2] = {0, 0};
+        s32 volume = 0;
+        u32 spu_off = 0, ring_off = 0;
+        s32 irq_off = -1, end = -1;
+        u32 total_sent = 0;
+        u16 state = 0;          // 0=stopped, 1=playing, 2=stopping
+        u64 kicks = 0, irqs = 0;
+    };
+    // Active DARE_RE.IRX SFX/stream voice (allocated on SPU2 via audio::sd_*).
+    struct DareVoice {
+        bool used = false;
+        bool report_pos = false;
+        bool paused = false;
+        u32 ee_id = 0;
+        u32 flags = 0;
+        u32 base_pitch = 0x10000u;
+        u32 channels = 1;
+        u32 sample_count = 0;
+        u32 spu_size = 0;
+        u32 spu_addr = 0;
+        u16 last_pitch = 0x1000u;
+        int core = 0;
+        int hw_voice[2] = {-1, -1};
     };
     struct DareState {
         bool loaded = false;
@@ -264,6 +298,11 @@ struct Sif {
         u32 poll_logs = 0;
         u32 cancel_logs = 0;
         u32 misc_logs = 0;
+        DareMov mov;
+        DareVoice voices[24];
+        u32 invalid_ids[24]{};
+        u32 invalid_count = 0;
+        bool invalid_reset = false;
     } dare;
 };
 
@@ -380,6 +419,7 @@ struct System {
     std::vector<GuestThread> threads;
     std::vector<Sema> semas;
     std::vector<IntcHandler> handlers;
+    u32 vcommon_handlers[16]{};  // SetVCommonHandler (syscall 0x0E) exception table
     u32 current_thread = 1;
     u32 next_thread_id = 2, next_sema_id = 1;
     u64 run_seq = 0;
@@ -446,7 +486,20 @@ struct System {
     u32 sif_dma_id = 1;
     u64 next_vblank = 0;
     u64 vblank_period = 2460060;  // 147.456 MHz bus clock / 59.94 Hz
+    u64 audio_cycle_acc = 0;      // fractional vblank -> 48 kHz sample accumulator
     u32 slice_budget = 0x4000;
+    u32 slice_cur_budget = 0;     // active slice budget for intra-slice COP0 Count
+    u32 cop0_count_bias = 0;      // offset applied by guest MTC0 $9 (Count)
+
+    // R5900 COP0 Count ($9) runs globally at 294.912 MHz (2x bus clock), independent of thread switches.
+    u32 cop0_count_read() const {
+        const u32 intra = (cpu.slice_left <= slice_cur_budget) ? (slice_cur_budget - cpu.slice_left) * 4u : 0u;
+        return (u32)(counter * 2ull) + intra + cop0_count_bias;
+    }
+    void cop0_count_write(u32 v) {
+        const u32 intra = (cpu.slice_left <= slice_cur_budget) ? (slice_cur_budget - cpu.slice_left) * 4u : 0u;
+        cop0_count_bias = v - ((u32)(counter * 2ull) + intra);
+    }
     // Diagnostic ring of the most recent DMAtags processed (used by the diag harness).
     std::string kput_buf;
     std::string log;
@@ -594,6 +647,20 @@ struct System {
                      std::vector<u8>& reply);
     u32  sif_memcard_rpc(u32 rpc_number, const u8* send, u32 send_size,
                          std::vector<u8>& reply);
+    // Universal Sony SDRDRV (libsd RPC, SID 0x80000701) backed by software SPU2.
+    u32  sif_sdr_rpc(u32 rpc_number, const u8* send, u32 send_size, std::vector<u8>& reply);
+    // DARE movie audio player & SFX stack HLE (backed by universal audio::sd_*).
+    void dare_mov_init();
+    void dare_mov_create(u32 size, u32 ring0, u32 ring1, u32 spu_size,
+                         u32 spu0, u32 spu1, s16 voice0, s16 voice1);
+    void dare_mov_destroy();
+    void dare_mov_reset();
+    void dare_mov_set_end(u32 end);
+    void dare_mov_start(u32 pitch, u32 volume);
+    void dare_mov_stop(u32 arg);
+    void dare_mov_on_spu_irq(int core);
+    void dare_exec_stack(const u8* send, u32 send_size);
+    void dare_prepare_voices_data(std::vector<u8>& out);
     u32  sif_soundsys_rpc(u32 rpc_number, const u8* send, u32 send_size, std::vector<u8>& reply);
     u32  iop_pack_file_size(const std::string& path);
     void soundsys_reset();

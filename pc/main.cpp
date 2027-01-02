@@ -5,11 +5,13 @@
 // With --no-window (or on a platform without Win32 support) this is a headless
 // command line runner suitable for automated tests and CI.
 #include "../src/system.h"
+#include "../src/audio.h"
 #include "../src/loader/elf.h"
 #include "../src/loader/iso.h"
 #include "../src/loader/dir_disc.h"
 #include "../src/ee/cpu.h"
 #include "../src/version.h"
+#include "audio_out.h"
 #include "window.h"
 #include "launcher.h"
 
@@ -38,7 +40,7 @@ extern "C" void manta_jit_writable(bool writable) { (void)writable; }
 namespace {
 
 struct Options {
-    std::string elf, iso, dir, log, screenshot, save_dir;
+    std::string elf, iso, dir, log, screenshot, save_dir, audio_dump;
     std::vector<std::string> guest_args;
     u32 frames = 0;
     bool no_window = false;
@@ -188,6 +190,7 @@ int manta_main(int argc, char** argv) {
         }
         if (a == "--log" && i + 1 < argc) { opt.log = argv[++i]; continue; }
         if (a == "--screenshot" && i + 1 < argc) { opt.screenshot = argv[++i]; continue; }
+        if (a == "--audio-dump" && i + 1 < argc) { opt.audio_dump = argv[++i]; continue; }
         if (a == "--save-dir" && i + 1 < argc) { opt.save_dir = argv[++i]; continue; }
         if ((a == "--no-window" || a == "--headless")) { opt.no_window = true; continue; }
         if (a == "--config" && i + 1 < argc) { opt.config = argv[++i]; continue; }
@@ -316,7 +319,7 @@ int manta_main(int argc, char** argv) {
     auto report_error = [&](const std::string& console_msg, const std::string& gui_msg) {
         std::fprintf(stderr, "manta: %s\n", console_msg.c_str());
         flush_early_log();
-        manta_pc::show_error(gui_msg);
+        if (!opt.no_window) manta_pc::show_error(gui_msg);
     };
 
     if (!opt.iso.empty()) {
@@ -404,6 +407,26 @@ int manta_main(int argc, char** argv) {
     ee_jit_init(16u << 20);
     sys.pad.skip_movies = opt.skip_movies;
 
+    manta_pc::AudioOut audio_out;
+    if (!opt.no_window) audio_out.open();
+    std::ofstream wav_out;
+    u64 wav_bytes = 0;
+    if (!opt.audio_dump.empty()) {
+        wav_out.open(opt.audio_dump, std::ios::binary | std::ios::trunc);
+        if (wav_out) {
+            u8 hdr[44]{};
+            wav_out.write((const char*)hdr, 44);
+        }
+    }
+    audio::set_sink([&](const s16* pcm, size_t frames) {
+        if (audio_out.is_open()) audio_out.push(pcm, frames);
+        if (wav_out) {
+            const size_t nbytes = frames * 4u;
+            wav_out.write((const char*)pcm, (std::streamsize)nbytes);
+            wav_bytes += nbytes;
+        }
+    });
+
     auto t0 = std::chrono::steady_clock::now();
 
     WindowOptions wo;
@@ -437,6 +460,19 @@ int manta_main(int argc, char** argv) {
     }
 
     auto t1 = std::chrono::steady_clock::now();
+    audio::set_sink(nullptr);
+    audio_out.close();
+    if (wav_out) {
+        const u32 data_sz = (u32)std::min<u64>(wav_bytes, 0x7FFFFFFFu);
+        const u32 riff_sz = data_sz + 36u;
+        u8 hdr[44] = {'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ',
+                      16,0,0,0, 1,0, 2,0, 0x80,0xBB,0,0, 0,0xEE,2,0, 4,0, 16,0, 'd','a','t','a', 0,0,0,0};
+        std::memcpy(hdr + 4, &riff_sz, 4);
+        std::memcpy(hdr + 40, &data_sz, 4);
+        wav_out.seekp(0);
+        wav_out.write((const char*)hdr, 44);
+        wav_out.close();
+    }
     double secs = std::chrono::duration<double>(t1 - t0).count();
     if (opt.stats) {
         std::printf("manta: exit=%d code=%d frames=%llu insns=%llu blocks=%llu dma=%llu prims=%llu time=%.3fs\n",

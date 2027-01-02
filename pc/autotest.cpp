@@ -7,6 +7,7 @@
 //
 // Build: pc\build.bat (produces build_pc\manta_autotest.exe).
 #include "../src/system.h"
+#include "../src/audio.h"
 #include "../src/loader/elf.h"
 #include "../src/loader/iso.h"
 #include "../src/loader/dir_disc.h"
@@ -56,6 +57,7 @@ namespace {
 struct PadEvent {
     u64 from = 0, to = 0;
     u16 mask = 0;
+    int lx = -1, ly = -1, rx = -1, ry = -1;  // -1 = unchanged (0x80 neutral)
 };
 
 struct ShotInfo {
@@ -96,6 +98,7 @@ struct Options {
     std::string out_dir = "autotest_out";
     std::string save_dir;   // empty -> in-memory memory card only
     std::string log_path;   // empty -> <out_dir>/run.log; "-" -> no log file
+    std::string audio_dump; // optional 48 kHz 16-bit stereo WAV output path
     std::string pads_spec;
     std::vector<std::string> pads_files;
     std::string profile;
@@ -244,7 +247,27 @@ bool parse_pad_line(const std::string& line, std::vector<PadEvent>& out) {
         ev.to = (dash == std::string::npos)
                     ? ev.from
                     : (u64)std::strtoull(range.substr(dash + 1).c_str(), nullptr, 10);
-        ev.mask = (u16)std::strtoul(mask.c_str(), nullptr, 16);
+        // Right side of ':' accepts comma-separated hex button mask and/or stick assignments (lx=XX,ly=XX,rx=XX,ry=XX).
+        size_t tp = 0;
+        while (tp < mask.size()) {
+            size_t cm = mask.find(',', tp);
+            std::string tok = mask.substr(tp, cm == std::string::npos ? std::string::npos : cm - tp);
+            tp = (cm == std::string::npos) ? mask.size() : cm + 1;
+            while (!tok.empty() && std::isspace((unsigned char)tok.front())) tok.erase(tok.begin());
+            while (!tok.empty() && std::isspace((unsigned char)tok.back())) tok.pop_back();
+            if (tok.empty()) continue;
+            size_t eq = tok.find('=');
+            if (eq != std::string::npos) {
+                std::string k = tok.substr(0, eq);
+                int v = (int)(std::strtoul(tok.substr(eq + 1).c_str(), nullptr, 16) & 0xFFu);
+                if (k == "lx") ev.lx = v;
+                else if (k == "ly") ev.ly = v;
+                else if (k == "rx") ev.rx = v;
+                else if (k == "ry") ev.ry = v;
+            } else {
+                ev.mask |= (u16)std::strtoul(tok.c_str(), nullptr, 16);
+            }
+        }
         if (ev.to < ev.from) std::swap(ev.from, ev.to);
         out.push_back(ev);
     }
@@ -562,13 +585,27 @@ struct Runner {
         }
     }
 
+    u64 audio_nonzero_samples = 0;
+    int audio_peak_sample = 0;
+
     void apply_pads() {
         u16 btns = 0;
+        u8 lx = 0x80, ly = 0x80, rx = 0x80, ry = 0x80;
         const u64 f = sys.gs.frame_count;
         for (const auto& ev : pads) {
-            if (f >= ev.from && f <= ev.to) btns |= ev.mask;
+            if (f >= ev.from && f <= ev.to) {
+                btns |= ev.mask;
+                if (ev.lx >= 0) lx = (u8)ev.lx;
+                if (ev.ly >= 0) ly = (u8)ev.ly;
+                if (ev.rx >= 0) rx = (u8)ev.rx;
+                if (ev.ry >= 0) ry = (u8)ev.ry;
+            }
         }
         sys.pad.buttons = btns;
+        sys.pad.lx = lx;
+        sys.pad.ly = ly;
+        sys.pad.rx = rx;
+        sys.pad.ry = ry;
     }
 
     void capture_shot(u64 frame) {
@@ -728,6 +765,13 @@ struct Runner {
         const double fps = elapsed_sec > 0.0 ? (double)sys.gs.frame_count / elapsed_sec : 0.0;
         line(fmt("frames: %llu  time: %.2fs  speed: %.1f fps", (unsigned long long)sys.gs.frame_count,
                  elapsed_sec, fps));
+        {
+            const audio::Stats ast = audio::stats();
+            line(fmt("audio: frames=%llu voice_batches=%llu irqs=%llu nonzero=%llu peak=%d",
+                     (unsigned long long)ast.frames, (unsigned long long)ast.voice_batches,
+                     (unsigned long long)ast.irqs, (unsigned long long)audio_nonzero_samples,
+                     audio_peak_sample));
+        }
         line(fmt("log: %llu lines (%llu non-noise)  stop_reason: %s", (unsigned long long)log_lines,
                  (unsigned long long)non_noise_lines, stop_reason.empty() ? "-" : stop_reason.c_str()));
         std::vector<const WatchStat*> wseen;
@@ -832,6 +876,7 @@ int main(int argc, char** argv) {
         if (a == "--out") { opt.out_dir = need("--out"); continue; }
         if (a == "--save-dir") { opt.save_dir = need("--save-dir"); continue; }
         if (a == "--log") { opt.log_path = need("--log"); continue; }
+        if (a == "--audio-dump") { opt.audio_dump = need("--audio-dump"); continue; }
         if (a == "--pads") { opt.pads_spec = need("--pads"); continue; }
         if (a == "--pads-file") { opt.pads_files.push_back(need("--pads-file")); continue; }
         if (a == "--profile") { opt.profile = need("--profile"); profile_set = true; continue; }
@@ -1088,6 +1133,33 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
     }
 
+    std::ofstream wav_out;
+    u64 wav_bytes = 0;
+    if (!opt.audio_dump.empty()) {
+        std::filesystem::create_directories(std::filesystem::path(opt.audio_dump).parent_path().empty()
+            ? std::filesystem::path(".") : std::filesystem::path(opt.audio_dump).parent_path());
+        wav_out.open(opt.audio_dump, std::ios::binary | std::ios::trunc);
+        if (wav_out) {
+            u8 hdr[44]{};
+            wav_out.write((const char*)hdr, 44);
+        }
+    }
+    audio::set_sink([&](const s16* pcm, size_t frames) {
+        const size_t n = frames * 2u;
+        for (size_t i = 0; i < n; ++i) {
+            const int v = pcm[i] < 0 ? -(int)pcm[i] : (int)pcm[i];
+            if (v) {
+                run.audio_nonzero_samples++;
+                if (v > run.audio_peak_sample) run.audio_peak_sample = v;
+            }
+        }
+        if (wav_out) {
+            const size_t nb = frames * 4u;
+            wav_out.write((const char*)pcm, (std::streamsize)nb);
+            wav_bytes += nb;
+        }
+    });
+
     const auto t0 = std::chrono::steady_clock::now();
     auto t_last_hb = t0;
     u64 hb_frames = 0;
@@ -1167,6 +1239,18 @@ int main(int argc, char** argv) {
     if (!opt.dump_ram.empty()) {
         std::ofstream rm(opt.dump_ram, std::ios::binary);
         if (rm) rm.write((const char*)sys.bus.ram, (std::streamsize)kRamSize);
+    }
+    audio::set_sink(nullptr);
+    if (wav_out) {
+        const u32 data_sz = (u32)std::min<u64>(wav_bytes, 0x7FFFFFFFu);
+        const u32 riff_sz = data_sz + 36u;
+        u8 hdr[44] = {'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ',
+                      16,0,0,0, 1,0, 2,0, 0x80,0xBB,0,0, 0,0xEE,2,0, 4,0, 16,0, 'd','a','t','a', 0,0,0,0};
+        std::memcpy(hdr + 4, &riff_sz, 4);
+        std::memcpy(hdr + 40, &data_sz, 4);
+        wav_out.seekp(0);
+        wav_out.write((const char*)hdr, 44);
+        wav_out.close();
     }
     if (run.log_file) { std::fclose(run.log_file); run.log_file = nullptr; }
 

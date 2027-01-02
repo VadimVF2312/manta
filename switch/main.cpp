@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "../src/system.h"
+#include "../src/audio.h"
 #include "../src/loader/elf.h"
 #include "../src/loader/iso.h"
 #include "../src/loader/dir_disc.h"
@@ -424,6 +425,86 @@ void update_guest_pad(System& sys, const PadState* pad) {
     sys.pad.ry = axis(-r.y);
 }
 
+// Real-time stereo 48 kHz 16-bit PCM audio output via libnx audout.
+struct SwitchAudioOut {
+    static constexpr size_t kNumBufs = 4;
+    static constexpr size_t kChunkFrames = 1024;
+    static constexpr size_t kChunkBytes = kChunkFrames * 4;
+    static constexpr size_t kAlignedBytes = (kChunkBytes + 0xFFFu) & ~size_t(0xFFFu);
+
+    bool active = false;
+    AudioOutBuffer bufs[kNumBufs]{};
+    u8* mem[kNumBufs]{};
+    bool queued[kNumBufs]{};
+    s16 accum[kChunkFrames * 2]{};
+    size_t accum_frames = 0;
+
+    bool open() {
+        if (R_FAILED(audoutInitialize())) return false;
+        if (R_FAILED(audoutStartAudioOut())) { audoutExit(); return false; }
+        for (size_t i = 0; i < kNumBufs; ++i) {
+            mem[i] = (u8*)aligned_alloc(0x1000, kAlignedBytes);
+            if (!mem[i]) { close(); return false; }
+            std::memset(mem[i], 0, kAlignedBytes);
+            bufs[i].next = nullptr;
+            bufs[i].buffer = mem[i];
+            bufs[i].buffer_size = kAlignedBytes;
+            bufs[i].data_size = kChunkBytes;
+            bufs[i].data_offset = 0;
+            queued[i] = false;
+        }
+        accum_frames = 0;
+        active = true;
+        return true;
+    }
+    void reap() {
+        AudioOutBuffer* rel = nullptr;
+        u32 count = 0;
+        if (R_SUCCEEDED(audoutGetReleasedAudioOutBuffer(&rel, &count))) {
+            while (rel) {
+                for (size_t i = 0; i < kNumBufs; ++i) {
+                    if (rel == &bufs[i]) { queued[i] = false; break; }
+                }
+                rel = rel->next;
+            }
+        }
+    }
+    void push(const s16* pcm, size_t frames) {
+        if (!active || !pcm || !frames) return;
+        reap();
+        size_t pos = 0;
+        while (pos < frames) {
+            const size_t n = std::min(frames - pos, kChunkFrames - accum_frames);
+            std::memcpy(accum + accum_frames * 2, pcm + pos * 2, n * 4);
+            accum_frames += n;
+            pos += n;
+            if (accum_frames == kChunkFrames) {
+                accum_frames = 0;
+                reap();
+                for (size_t i = 0; i < kNumBufs; ++i) {
+                    if (!queued[i]) {
+                        std::memcpy(mem[i], accum, kChunkBytes);
+                        if (R_SUCCEEDED(audoutAppendAudioOutBuffer(&bufs[i]))) queued[i] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    void close() {
+        if (active) {
+            audoutStopAudioOut();
+            audoutExit();
+            active = false;
+        }
+        for (size_t i = 0; i < kNumBufs; ++i) {
+            if (mem[i]) { std::free(mem[i]); mem[i] = nullptr; }
+            queued[i] = false;
+        }
+    }
+    ~SwitchAudioOut() { close(); }
+};
+
 void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb, std::string& status_out,
               bool use_gl, const std::string& gl_error) {
     auto sys_holder = std::make_unique<System>();
@@ -507,6 +588,11 @@ void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb
     sys.exec_ps2(entry, gp, (int)args.size(), kArgvTable);
     ee_jit_reset();
     g_next_frame_tick = 0;
+
+    SwitchAudioOut sw_audio;
+    if (sw_audio.open()) {
+        audio::set_sink([&sw_audio](const s16* pcm, size_t frames) { sw_audio.push(pcm, frames); });
+    }
 
     sys.logf("[manta] starting %s: pc=%08x gp=%08x jit=%s (%u MB)\n", game.name.c_str(), entry, gp,
              jit_ok ? "on" : "off (interpreter)", jit_size_mb);
@@ -599,6 +685,8 @@ void run_game(const GameEntry& game, PadState* pad, bool jit_ok, u32 jit_size_mb
             svcSleepThread(500000ULL);  // 0.5 ms: waiting for the next interrupt
         }
     }
+    audio::set_sink(nullptr);
+    sw_audio.close();
     const u64 t1 = svcGetSystemTick();
     const double secs = t1 > t0 ? (double)(t1 - t0) / 19200000.0 : 0.0;
 

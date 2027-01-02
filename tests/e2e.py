@@ -756,6 +756,93 @@ def vif1_unpack_to_vu1_memory():
     check(proc.returncode == 0, f'vif unpack test rc={proc.returncode}\n{proc.stdout}\n{log[-3000:]}')
 
 
+@test
+def r5900_fpu_cop0_trap():
+    """R5900 FPU (SQRT.S, RSQRT.S, MSUB.S, CVT.W.S), CFC2 sign-ext, COP0 Count ($9), and Trap handler."""
+    import struct
+    def f32(x): return struct.unpack('<I', struct.pack('<f', x))[0]
+    a = Asm()
+    def cop1_s(fd, fs, ft, fn): a.emit((0x11 << 26) | (0x10 << 21) | (ft << 16) | (fs << 11) | (fd << 6) | fn)
+    def mtc1(rt, fs): a.emit((0x11 << 26) | (0x04 << 21) | (rt << 16) | (fs << 11))
+    def mfc1(rt, fs): a.emit((0x11 << 26) | (0x00 << 21) | (rt << 16) | (fs << 11))
+    def ctc2(rt, rd): a.emit((0x12 << 26) | (0x06 << 21) | (rt << 16) | (rd << 11))
+    def cfc2(rt, rd): a.emit((0x12 << 26) | (0x02 << 21) | (rt << 16) | (rd << 11))
+    def mfc0(rt, rd): a.emit((0x10 << 26) | (0x00 << 21) | (rt << 16) | (rd << 11))
+    def mtc0(rt, rd): a.emit((0x10 << 26) | (0x04 << 21) | (rt << 16) | (rd << 11))
+
+    # 1) SQRT.S fd, ft (must read ft, NOT fs=f0!)
+    a.li32(T0, f32(100.0)); mtc1(T0, 0)   # f0 = 100.0
+    a.li32(T1, f32(9.0));   mtc1(T1, 4)   # f4 = 9.0
+    cop1_s(2, 0, 4, 0x04)                 # SQRT.S f2, f4 -> 3.0
+    mfc1(T2, 2); a.li32(T3, f32(3.0))
+    a.bne(T2, T3, 'fail'); a.nop()
+
+    # 2) RSQRT.S fd, fs, ft (fs / sqrt(|ft|))
+    a.li32(T0, f32(12.0)); mtc1(T0, 5)
+    a.li32(T1, f32(4.0));  mtc1(T1, 6)
+    cop1_s(3, 5, 6, 0x16)                 # RSQRT.S f3, f5, f6 -> 6.0
+    mfc1(T2, 3); a.li32(T3, f32(6.0))
+    a.bne(T2, T3, 'fail'); a.nop()
+
+    # 3) MULA.S + MSUB.S (ACC - fs*ft = 10*2 - 3*5 = +5.0, not -5.0!)
+    a.li32(T0, f32(10.0)); mtc1(T0, 1)
+    a.li32(T1, f32(2.0));  mtc1(T1, 2)
+    a.li32(T2, f32(3.0));  mtc1(T2, 4)
+    a.li32(T3, f32(5.0));  mtc1(T3, 5)
+    cop1_s(0, 1, 2, 0x1A)                 # MULA.S f1, f2 (ACC = 20.0)
+    cop1_s(3, 4, 5, 0x1D)                 # MSUB.S f3, f4, f5 (ACC - 15.0 = 5.0)
+    mfc1(T4, 3); a.li32(T5, f32(5.0))
+    a.bne(T4, T5, 'fail'); a.nop()
+
+    # 4) CVT.W.S truncation toward zero (2.9 -> 2, -2.9 -> -2)
+    a.li32(T0, f32(2.9));  mtc1(T0, 1)
+    cop1_s(2, 1, 0, 0x24)
+    mfc1(T2, 2); a.li32(T3, 2)
+    a.bne(T2, T3, 'fail'); a.nop()
+    a.li32(T0, f32(-2.9)); mtc1(T0, 1)
+    cop1_s(2, 1, 0, 0x24)
+    mfc1(T2, 2); a.li32(T3, 0xFFFFFFFE)
+    a.bne(T2, T3, 'fail'); a.nop()
+
+    # 5) CFC2 sign-extension for 16-bit VI registers
+    a.li32(T0, 0xFFFF); ctc2(T0, 1)
+    cfc2(T1, 1); a.li32(T2, 0xFFFFFFFF)
+    a.bne(T1, T2, 'fail'); a.nop()
+
+    # 6) COP0 Count ($9) resets via MTC0 and increments monotonically
+    mtc0(ZERO, 9)
+    a.li32(T0, 64)
+    a.label('spin')
+    a.addiu(T0, T0, -1)
+    a.bne(T0, ZERO, 'spin'); a.nop()
+    mfc0(T1, 9)
+    a.beq(T1, ZERO, 'fail'); a.nop()
+
+    # 7) SetVCommonHandler(13, trap_handler) + TEQ + ERET
+    a.li32(S7, 0)
+    a.li32(A0, 13)
+    a.la(A1, 'trap_handler')
+    a.li32(V1, 0x0E)                      # SetVCommonHandler
+    a.syscall()
+    a.emit(0x00000034)                    # TEQ $zero, $zero
+    a.li32(T0, 1)
+    a.bne(S7, T0, 'fail'); a.nop()
+    exit_with(a, code=0)
+
+    a.label('trap_handler')
+    a.addiu(S7, S7, 1)
+    mfc0(K0, 14)                        # EPC
+    a.addiu(K0, K0, 4)
+    mtc0(K0, 14)
+    a.eret(); a.nop()
+
+    a.label('fail')
+    exit_with(a, code=1)
+
+    proc, log = run_elf(build_elf(a.assemble()))
+    check(proc.returncode == 0, f'r5900_fpu_cop0_trap failed rc={proc.returncode}\n{log[-2000:]}')
+
+
 # ------------------------------------------------------------------ disc image tests
 @test
 def iso9660_disc_boot():

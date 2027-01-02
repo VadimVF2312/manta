@@ -184,7 +184,7 @@ public:
             case REG_VPU_STAT: return v.vpu_stat;
             case REG_CMSAR1: return v.cmsar[1];
             default:
-                if (idx < 16) return v.vi[idx];
+                if (idx < 16) return (u32)(s32)(s16)v.vi[idx];
                 return 0;
         }
     }

@@ -306,6 +306,44 @@ Surface trx_src_surface(const Gs& g) {
                       (u32)((g.bitbltbuf >> 24) & 0x3Full));
 }
 
+// Optional telemetry for offline analysis (tests/research): MANTA_GS_CAP=<file> writes every
+// GIF->VRAM transfer and VRAM->VRAM copy with its pixel data, for frames MANTA_GS_CAP_F.._T.
+namespace {
+FILE* g_cap = nullptr;
+bool g_cap_tried = false;
+bool g_cap_pending = false;
+u64 g_cap_f0 = 0, g_cap_f1 = ~0ull;
+u64 g_cap_frame = 0, g_cap_bbb = 0, g_cap_pos = 0, g_cap_reg = 0;
+std::vector<u32> g_cap_pix;
+
+void cap_init() {
+    if (g_cap_tried) return;
+    g_cap_tried = true;
+    const char* p = std::getenv("MANTA_GS_CAP");
+    if (!p || !*p) return;
+    g_cap = std::fopen(p, "wb");
+    if (const char* a = std::getenv("MANTA_GS_CAP_F")) g_cap_f0 = std::strtoull(a, nullptr, 0);
+    if (const char* b = std::getenv("MANTA_GS_CAP_T")) g_cap_f1 = std::strtoull(b, nullptr, 0);
+}
+
+void cap_flush() {
+    if (!g_cap_pending) return;
+    g_cap_pending = false;
+    const u32 n = (u32)g_cap_pix.size();
+    if (g_cap) {
+        const u8 type = 1;
+        std::fwrite(&type, 1, 1, g_cap);
+        std::fwrite(&g_cap_frame, 8, 1, g_cap);
+        std::fwrite(&g_cap_bbb, 8, 1, g_cap);
+        std::fwrite(&g_cap_pos, 8, 1, g_cap);
+        std::fwrite(&g_cap_reg, 8, 1, g_cap);
+        std::fwrite(&n, 4, 1, g_cap);
+        if (n) std::fwrite(g_cap_pix.data(), 4, n, g_cap);
+    }
+    g_cap_pix.clear();
+}
+}  // namespace
+
 // Host -> VRAM. Pixels form one continuous stream, so CT24 pixels may straddle quadwords.
 void trx_feed_qword(System& s, u64 q) {
     Gs& g = s.gs;
@@ -316,7 +354,9 @@ void trx_feed_qword(System& s, u64 q) {
         g.trx_acc |= (u64)(u32)(q >> (half * 32)) << g.trx_bits;
         g.trx_bits += 32;
         while (g.trx_bits >= bits && g.trx_active) {
-            surf_set_raw(s, d, (g.trx_dx + g.trx_px) & 2047u, (g.trx_dy + g.trx_py) & 2047u, (u32)g.trx_acc & mask);
+            const u32 raw = (u32)g.trx_acc & mask;
+            surf_set_raw(s, d, (g.trx_dx + g.trx_px) & 2047u, (g.trx_dy + g.trx_py) & 2047u, raw);
+            if (g_cap_pending) g_cap_pix.push_back(raw);
             g.trx_acc >>= bits;
             g.trx_bits -= bits;
             if (++g.trx_px >= g.trx_w) {
@@ -325,11 +365,21 @@ void trx_feed_qword(System& s, u64 q) {
             }
         }
     }
+    if (!g.trx_active) cap_flush();
     g.frame_dirty = true;
 }
 
 void trx_start_gif2vram(System& s) {
     Gs& g = s.gs;
+    cap_init();
+    cap_flush();
+    if (g_cap && g.frame_count >= g_cap_f0 && g.frame_count <= g_cap_f1) {
+        g_cap_pending = true;
+        g_cap_frame = g.frame_count;
+        g_cap_bbb = g.bitbltbuf;
+        g_cap_pos = g.trxpos;
+        g_cap_reg = g.trxreg;
+    }
     g.trx_dx = (u32)((g.trxpos >> 32) & 0x7FFu);
     g.trx_dy = (u32)((g.trxpos >> 48) & 0x7FFu);
     g.trx_w = (u32)(g.trxreg & 0xFFFu);
@@ -347,6 +397,17 @@ void trx_vram_copy(System& s) {
     const u32 sx = (u32)(g.trxpos & 0x7FFu), sy = (u32)((g.trxpos >> 16) & 0x7FFu);
     const u32 dx = (u32)((g.trxpos >> 32) & 0x7FFu), dy = (u32)((g.trxpos >> 48) & 0x7FFu);
     if (!rw || !rh) return;
+    cap_init();
+    cap_flush();
+    if (g_cap && g.frame_count >= g_cap_f0 && g.frame_count <= g_cap_f1) {
+        const u8 type = 2;
+        const u64 frame = g.frame_count;
+        std::fwrite(&type, 1, 1, g_cap);
+        std::fwrite(&frame, 8, 1, g_cap);
+        std::fwrite(&g.bitbltbuf, 8, 1, g_cap);
+        std::fwrite(&g.trxpos, 8, 1, g_cap);
+        std::fwrite(&g.trxreg, 8, 1, g_cap);
+    }
     // Buffer the whole source rectangle so overlapping copies are safe.
     std::vector<u32> tmp((size_t)rw * rh);
     for (u32 y = 0; y < rh; y++)
@@ -488,6 +549,7 @@ struct Sampler {
     u32 raw_shift = 0, raw_mask = 0xFFFFFFFFu;
     u32 texa_lo = 0, texa_hi = 0;
     bool aem = false;
+    bool bilinear = false;
     u32 clut_base = 0;
 
     Sampler() = default;
@@ -505,6 +567,17 @@ struct Sampler {
         texa_lo = (u32)(g.texa & 0xFFu) << 24;
         texa_hi = (u32)((g.texa >> 32) & 0xFFu) << 24;
         aem = (g.texa & 0x8000u) != 0;
+        const u64 tex1 = g.tex1[ctx];
+        const bool mmag = ((tex1 >> 5) & 1ull) != 0;
+        const bool mmin_lin = (((u32)((tex1 >> 6) & 7ull)) & 1u) != 0;
+        if (mmag == mmin_lin) {
+            bilinear = mmag;
+        } else {
+            const bool lcm = (tex1 & 1ull) != 0;
+            s32 k = (s32)((tex1 >> 32) & 0xFFFull);
+            if (k & 0x800) k -= 0x1000;
+            bilinear = (lcm && k > 0) ? mmin_lin : mmag;
+        }
         const Format& f = *su.fmt;
         if (!indexed) {
             if (f.shift == 0 && f.store == 32 && f.bits == 32) kind = 0;
@@ -571,6 +644,30 @@ struct Sampler {
             default: return lookup_clut(g, (rd32(vr + a) >> raw_shift) & raw_mask);
         }
     }
+    // PS2 GS bilinear filter: -0.5 texel shift, 4-bit fractional weights, independent wrap/clamp
+    // per corner (matches PCSX2 GSDrawScanline + GSVector4i::lerp16_4).
+    inline u32 fetch_bilinear(const System& s, float u_tex, float v_tex) const {
+        const float uf = std::clamp(u_tex - 0.5f, -1e6f, 1e6f);
+        const float vf = std::clamp(v_tex - 0.5f, -1e6f, 1e6f);
+        const s32 u4 = (s32)floorf(uf * 16.0f);
+        const s32 v4 = (s32)floorf(vf * 16.0f);
+        const int u0 = u4 >> 4, v0 = v4 >> 4;
+        const s32 fu = u4 & 15, fv = v4 & 15;
+        const u32 c00 = fetch_fast(s, u0, v0);
+        if (!fu && !fv) return c00;
+        const u32 c01 = fetch_fast(s, u0 + 1, v0);
+        const u32 c10 = fetch_fast(s, u0, v0 + 1);
+        const u32 c11 = fetch_fast(s, u0 + 1, v0 + 1);
+        auto lerp4 = [](s32 a, s32 b, s32 f) -> s32 { return a + (((b - a) * f) >> 4); };
+        auto ch = [&](int sh) -> u32 {
+            const s32 a00 = (s32)((c00 >> sh) & 0xFFu), a01 = (s32)((c01 >> sh) & 0xFFu);
+            const s32 a10 = (s32)((c10 >> sh) & 0xFFu), a11 = (s32)((c11 >> sh) & 0xFFu);
+            const s32 top = lerp4(a00, a01, fu);
+            const s32 bot = lerp4(a10, a11, fu);
+            return (u32)lerp4(top, bot, fv) << sh;
+        };
+        return ch(0) | ch(8) | ch(16) | ch(24);
+    }
     u32 fetch(const System& s, int u, int v) const {
         const Gs& g = s.gs;
         const u32 raw = surf_get_raw(s, su, (u32)wrap(u, au), (u32)wrap(v, av));
@@ -630,40 +727,27 @@ struct Blender {
         return cl(r) | (cl(g) << 8) | (cl(bl) << 16);
     }
 
+    // PS2 GS alpha blending applies only to RGB; output alpha is always source alpha (As).
     inline u32 operator()(u32 src, u32 dst) const {
-        const u32 rgb_a = src & 0xFFFFFFu;
+        const s32 f = c == 0 ? (s32)(src >> 24) : c == 1 ? (s32)(dst >> 24) : c == 2 ? fix : 0;
         u32 out_rgb;
         switch (mode) {
-            case 1: {
-                const s32 f = (s32)(src >> 24);
+            case 1:
+            case 2:
                 out_rgb = clamp ? tris<true>(src, dst, dst, f) : tris<false>(src, dst, dst, f);
                 break;
-            }
-            case 2: {
-                const s32 f = (s32)(dst >> 24);
-                out_rgb = clamp ? tris<true>(src, dst, dst, f) : tris<false>(src, dst, dst, f);
-                break;
-            }
-            case 3: {
-                const s32 f = (s32)(src >> 24);
+            case 3:
+            case 4:
                 out_rgb = clamp ? tris<true>(src, 0, dst, f) : tris<false>(src, 0, dst, f);
                 break;
-            }
-            case 4: {
-                const s32 f = (s32)(dst >> 24);
-                out_rgb = clamp ? tris<true>(src, 0, dst, f) : tris<false>(src, 0, dst, f);
-                break;
-            }
             default: {
                 const u32 ca = a == 0 ? src : (a == 1 ? dst : 0u);
                 const u32 cb = b == 0 ? src : (b == 1 ? dst : 0u);
                 const u32 cd = d == 0 ? src : (d == 1 ? dst : 0u);
-                const s32 f = c == 0 ? (s32)(src >> 24) : c == 1 ? (s32)(dst >> 24) : c == 2 ? fix : 0;
                 out_rgb = clamp ? tris<true>(ca, cb, cd, f) : tris<false>(ca, cb, cd, f);
                 break;
             }
         }
-        (void)rgb_a;
         return (src & 0xFF000000u) | out_rgb;
     }
 };
@@ -709,7 +793,8 @@ struct Fragment {
 struct Pipeline {
     u32 attr = 0, mask = 0, tfx = 0, zmax = 0;
     u64 test = 0;
-    bool tcc = false, z_write = false, fba = false, use_z = false;
+    bool tcc = false, z_write = false, fba = false, use_z = false, dthe = false;
+    s8 dimx[4][4]{};
     float tw = 1, th = 1;
     s32 fog_r = 0, fog_g = 0, fog_b = 0;
     Surface fb, zs;
@@ -727,6 +812,16 @@ struct Pipeline {
         mask = (u32)(frame_reg >> 32);  // FBMSK: 1 bits keep the old value
         test = gs.test[ctx];
         fba = (gs.fba[ctx] & 1ull) != 0;
+        dthe = (gs.dthe & 1ull) != 0 && fb.fmt->bits == 16;
+        if (dthe) {
+            for (int r = 0; r < 4; r++) {
+                for (int c = 0; c < 4; c++) {
+                    s32 v = (s32)((gs.dimx >> ((r * 4 + c) * 4)) & 7ull);
+                    if (v & 4) v -= 8;  // 3-bit signed: -4..+3
+                    dimx[r][c] = (s8)v;
+                }
+            }
+        }
         fog_r = (s32)(gs.fogcol & 0xFFu);
         fog_g = (s32)((gs.fogcol >> 8) & 0xFFu);
         fog_b = (s32)((gs.fogcol >> 16) & 0xFFu);
@@ -786,17 +881,27 @@ void shade_pixel(System& s, Pipeline& p, const Fragment& f) {
     s32 cr = (s32)clamp_u8(f.r), cg = (s32)clamp_u8(f.g), cb = (s32)clamp_u8(f.b), ca = (s32)clamp_u8(f.a);
 
     if (attr & 0x10u) {  // TME
-        int uu, vv;
-        // The small bias keeps exact texel boundaries from rounding down.
-        if (attr & 0x100u) {  // FST: UV coordinates
-            uu = (int)floorf(f.u * (1.0f / 16.0f) + 1.0f / 256.0f);
-            vv = (int)floorf(f.v * (1.0f / 16.0f) + 1.0f / 256.0f);
+        u32 tex;
+        if (p.tex.bilinear) {
+            if (attr & 0x100u) {  // FST: UV coordinates
+                tex = p.tex.fetch_bilinear(s, f.u * (1.0f / 16.0f), f.v * (1.0f / 16.0f));
+            } else {
+                const float invq = f.q != 0.0f ? 1.0f / f.q : 0.0f;
+                tex = p.tex.fetch_bilinear(s, f.s * invq * p.tw, f.t * invq * p.th);
+            }
         } else {
-            const float invq = f.q != 0.0f ? 1.0f / f.q : 0.0f;
-            uu = (int)floorf(std::clamp(f.s * invq * p.tw + 1.0f / 256.0f, -1e6f, 1e6f));
-            vv = (int)floorf(std::clamp(f.t * invq * p.th + 1.0f / 256.0f, -1e6f, 1e6f));
+            int uu, vv;
+            // The small bias keeps exact texel boundaries from rounding down.
+            if (attr & 0x100u) {  // FST: UV coordinates
+                uu = (int)floorf(f.u * (1.0f / 16.0f) + 1.0f / 256.0f);
+                vv = (int)floorf(f.v * (1.0f / 16.0f) + 1.0f / 256.0f);
+            } else {
+                const float invq = f.q != 0.0f ? 1.0f / f.q : 0.0f;
+                uu = (int)floorf(std::clamp(f.s * invq * p.tw + 1.0f / 256.0f, -1e6f, 1e6f));
+                vv = (int)floorf(std::clamp(f.t * invq * p.th + 1.0f / 256.0f, -1e6f, 1e6f));
+            }
+            tex = p.tex.fetch_fast(s, uu, vv);
         }
-        const u32 tex = p.tex.fetch_fast(s, uu, vv);
         const s32 tr = (s32)(tex & 0xFFu), tg = (s32)((tex >> 8) & 0xFFu), tb = (s32)((tex >> 16) & 0xFFu);
         const s32 ta = (s32)(tex >> 24);
         const u32 tfx = p.tfx;
@@ -838,6 +943,7 @@ void shade_pixel(System& s, Pipeline& p, const Fragment& f) {
         if (!alpha_test(test, (u32)ca, write_fb, write_z, rgb_only)) return;
     }
 
+    // PABE: when enabled, only pixels with source alpha bit 7 == 1 (As >= 0x80) are blended.
     const bool blend_on = (attr & 0x40u) && (!gs.pabe || (color >> 31));
     const u32 mask = p.mask | (rgb_only ? 0xFF000000u : 0u);
     const bool date = (test & (1ull << 14)) && p.fb.psm != 0x01 && p.fb.psm != 0x31;
@@ -867,7 +973,16 @@ void shade_pixel(System& s, Pipeline& p, const Fragment& f) {
     if (!write_fb) return;
 
     if (blend_on)  // ABE
-        color = (color & 0xFF000000u) | (p.blend(color, dst) & 0x00FFFFFFu);
+        color = p.blend(color, dst);
+    if (p.dthe) {
+        const s32 d = p.dimx[f.y & 3][f.x & 3];
+        auto dit = [&](u32 ch) -> u32 {
+            const s32 v = (s32)ch + d;
+            return p.blend.clamp ? (u32)(v < 0 ? 0 : (v > 255 ? 255 : v)) : ((u32)v & 0xFFu);
+        };
+        color = (color & 0xFF000000u) | dit(color & 0xFFu) | (dit((color >> 8) & 0xFFu) << 8) |
+                (dit((color >> 16) & 0xFFu) << 16);
+    }
     if (p.fba) color |= 0x80000000u;
     if (mask) color = (color & ~mask) | (dst & mask);
 
@@ -903,7 +1018,7 @@ void fill_flat(System& s, const Pipeline& p, u32 color, u32 z, int x0, int y0, i
 
     // 16-bit targets without depth/scissor complexity (usually clears, fades and untextured
     // rectangles): source colour is constant, so 5-bit blending reduces to 32-entry tables.
-    if (!date && mask == 0 && ztst == 1 && !write_z && x0 >= 0 && y0 >= 0 &&
+    if (!date && !p.dthe && mask == 0 && ztst == 1 && !write_z && x0 >= 0 && y0 >= 0 &&
         p.fb.fmt->store == 16 && p.fb.fmt->bits == 16 && p.fb.fmt->shift == 0) {
         if (!write_fb) {
             s.gs.frame_dirty = true;
@@ -988,7 +1103,8 @@ void fill_flat(System& s, const Pipeline& p, u32 color, u32 z, int x0, int y0, i
                 u32 c = solid;
                 if (read_fb) {
                     const u32 dst = rd32(fp);
-                    if (blend) c = lut[0][dst & 255u] | lut[1][(dst >> 8) & 255u] | lut[2][(dst >> 16) & 255u] | alpha;
+                    if (blend)
+                        c = lut[0][dst & 255u] | lut[1][(dst >> 8) & 255u] | lut[2][(dst >> 16) & 255u] | alpha;
                     c = (c & ~keep) | (dst & keep);
                 }
                 wr32(fp, c);
@@ -1009,7 +1125,16 @@ void fill_flat(System& s, const Pipeline& p, u32 color, u32 z, int x0, int y0, i
             if (write_z) surf_set_raw(s, p.zs, x, y, z);
             if (!write_fb) continue;
             u32 c = color;
-            if (blend) c = (c & 0xFF000000u) | (p.blend(c, dst) & 0x00FFFFFFu);
+            if (blend) c = p.blend(c, dst);
+            if (p.dthe) {
+                const s32 d = p.dimx[yi & 3][xi & 3];
+                auto dit = [&](u32 ch) -> u32 {
+                    const s32 v = (s32)ch + d;
+                    return p.blend.clamp ? (u32)(v < 0 ? 0 : (v > 255 ? 255 : v)) : ((u32)v & 0xFFu);
+                };
+                c = (c & 0xFF000000u) | dit(c & 0xFFu) | (dit((c >> 8) & 0xFFu) << 8) |
+                    (dit((c >> 16) & 0xFFu) << 16);
+            }
             if (p.fba) c |= 0x80000000u;
             if (mask) c = (c & ~mask) | (dst & mask);
             surf_set_raw(s, p.fb, x, y, rgba8_to_raw(c, p.fb));
@@ -1137,7 +1262,7 @@ void sprite_fast(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex& 
                 if constexpr (kBlend != 0) {
                     if (!gs.pabe || (color >> 31)) {
                         const u32 dst = rd32(vram + fa);
-                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                        color = blend_fast<kBlend>(color, dst);
                     }
                 }
                 if (fba) color |= 0x80000000u;
@@ -1148,7 +1273,7 @@ void sprite_fast(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex& 
                 if constexpr (kBlend != 0) {
                     if (!gs.pabe || (color >> 31)) {
                         const u32 dst = raw | 0x80000000u;
-                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                        color = blend_fast<kBlend>(color, dst);
                     }
                 }
                 if (fba) color |= 0x80000000u;
@@ -1160,7 +1285,7 @@ void sprite_fast(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex& 
                         const u32 raw16 = rd16(vram + fa);
                         const u32 dst = ((raw16 & 0x1Fu) << 3) | ((raw16 & 0x3E0u) << 6) |
                                         ((raw16 & 0x7C00u) << 9) | ((raw16 & 0x8000u) << 16);
-                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                        color = blend_fast<kBlend>(color, dst);
                     }
                 }
                 if (fba) color |= 0x80000000u;
@@ -1251,7 +1376,7 @@ void sprite_decal(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex&
                 if constexpr (kBlend != 0) {
                     if (do_blend) {
                         const u32 dst = rd32(vram + fa);
-                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                        color = blend_fast<kBlend>(color, dst);
                     }
                 }
                 color |= fba_mask;
@@ -1262,7 +1387,7 @@ void sprite_decal(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex&
                 if constexpr (kBlend != 0) {
                     if (do_blend) {
                         const u32 dst = raw | 0x80000000u;
-                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                        color = blend_fast<kBlend>(color, dst);
                     }
                 }
                 color |= fba_mask;
@@ -1274,7 +1399,7 @@ void sprite_decal(System& s, Pipeline& p, const Gs::Vertex& a, const Gs::Vertex&
                         const u32 raw16 = rd16(vram + fa);
                         const u32 dst = ((raw16 & 0x1Fu) << 3) | ((raw16 & 0x3E0u) << 6) |
                                         ((raw16 & 0x7C00u) << 9) | ((raw16 & 0x8000u) << 16);
-                        color = (color & 0xFF000000u) | (blend_fast<kBlend>(color, dst) & 0x00FFFFFFu);
+                        color = blend_fast<kBlend>(color, dst);
                     }
                 }
                 color |= fba_mask;
@@ -1397,7 +1522,7 @@ void raster_triangle(System& s, const Gs::Vertex& a, const Gs::Vertex& b0, const
         for (int x = minx; x <= maxx; x++, v0 -= sx0, v1 -= sx1, v2 -= sx2) {
             if (v0 + e0.bias >= 0 && v1 + e1.bias >= 0 && v2 + e2.bias >= 0) {
                 f.x = x;
-                f.z = (u32)std::min(4294967295.0, zval + 0.5);
+                f.z = (u32)std::clamp(zval + 0.5, 0.0, 4294967295.0);
                 if (gouraud) {
                     f.r = val_r; f.g = val_g; f.b = val_b; f.a = val_a;
                 }
@@ -1446,6 +1571,7 @@ void System::gs_draw_sprite(const Gs::Vertex& a, const Gs::Vertex& b) {
     if (minx > maxx || miny > maxy) return;
 #ifndef MANTA_NO_SPRITE_FAST
     if ((pipe.attr & 0x10u) && (pipe.attr & 0x100u) && !(pipe.attr & 0x20u) && !pipe.use_z &&
+        !pipe.tex.bilinear && !pipe.dthe &&
         !(pipe.test & 1ull) && !(pipe.test & (1ull << 14)) && pipe.mask == 0 &&
         pipe.tex.au.mode <= 1 && pipe.tex.av.mode <= 1 && pipe.tex.kind <= 2 && pipe.fb_row.kind <= 2) {
         int blend_kind = 0;
@@ -1455,7 +1581,7 @@ void System::gs_draw_sprite(const Gs::Vertex& a, const Gs::Vertex& b) {
             const int m = pipe.blend.mode;
             if (!pipe.blend.clamp || m < 1 || m > 4) fast_ok = false;
             else if (m == 1 && !pipe.tcc && b.a == 0x80) blend_kind = 0;  // identity blend
-            else if (decal && gs.pabe && b.a < 0x80) blend_kind = 0;         // blend never applies
+            else if (decal && gs.pabe && b.a < 0x80) blend_kind = 0;        // PABE: alpha MSB=0, no blend
             else blend_kind = m;
         }
         if (fast_ok) {
@@ -1843,6 +1969,7 @@ void System::gs_write_reg(u32 idx, u64 data) {
 void System::gs_present() {
     Gs& g = gs;
     if (!g.vram) return;
+    cap_flush();
 
     u32 w = 640, h = 448, dbx = 0, dby = 0;
     Surface src = frame_surface(g.frame[0]);  // fallback without valid display registers
