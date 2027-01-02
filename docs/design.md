@@ -1,9 +1,16 @@
 # Архитектура Manta
 
 Документ описывает, как устроен проект, какие решения приняты и где сознательно
-допущены упрощения. Код написан с нуля (clean-room) по публичной документации на
-оборудование PS2 (ps2tek) и открытым реализациям (PCSX2, ps2sdk) — как справочникам по
-поведению, без заимствования кода.
+допущены упрощения. Основа проекта — движок [PS2 Web Recomp](https://github.com/snuri00/ps2-web-recomp)
+(автор Samir Nuri, лицензия MIT); текст лицензии и перечень заимствований находятся в
+[`third_party/ps2-web-recomp/LICENSE`](../third_party/ps2-web-recomp/LICENSE) и
+[`README.upstream.md`](../README.upstream.md). Таблицы видеодекодера взяты из эмулятора
+Play! по лицензии BSD-2-Clause (уведомление —
+[`third_party/ps2-web-recomp/runtime/src/ipu/NOTICE`](../third_party/ps2-web-recomp/runtime/src/ipu/NOTICE)).
+Таблицы VLC видеодекодера находятся в `src/hw/ipu_tables.hpp`. Остальной код Manta написан
+с нуля (clean-room) по публичной документации на оборудование PS2 (ps2tek) и открытым
+реализациям (PCSX2, ps2sdk) — как справочникам по поведению, без заимствования их кода.
+Manta не связана с Sony и правообладателями игр.
 
 ## 1. Общая схема
 

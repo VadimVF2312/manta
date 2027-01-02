@@ -7,8 +7,22 @@
 Manta работает **на самой консоли**, внутри homebrew-приложения: ПК для запуска не нужен
 и используется только для сборки и отладки.
 
-Manta — самостоятельный проект (clean-room): в репозитории нет игр, BIOS, ключей, образов
-или кода PlayStation 2. Запускаются только ваши собственные файлы с SD-карты.
+Manta — независимый проект: собственный код написан с нуля (clean-room), сторонние
+материалы перечислены в [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md). В репозитории
+нет игр, BIOS, ключей, образов или кода PlayStation 2. Запускаются только ваши собственные
+файлы с SD-карты.
+
+**Основа проекта:** движок [PS2 Web Recomp](https://github.com/snuri00/ps2-web-recomp)
+(автор Samir Nuri, лицензия MIT). Подробности, тексты лицензий и перечень заимствований —
+в [`README.upstream.md`](README.upstream.md), [`third_party/ps2-web-recomp/LICENSE`](third_party/ps2-web-recomp/LICENSE)
+и [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md). Таблицы VLC видеодекодера
+(`src/hw/ipu_tables.hpp`) взяты из эмулятора Play! через PS2 Web Recomp — уведомление в
+[`third_party/ps2-web-recomp/runtime/src/ipu/NOTICE`](third_party/ps2-web-recomp/runtime/src/ipu/NOTICE).
+
+Manta не связана с Sony Interactive Entertainment, Sony Corporation или
+правообладателями игр, не одобрена и не спонсируется ими. PlayStation 2 и связанные
+товарные знаки принадлежат их правообладателям. Пользователь запускает только собственные
+файлы.
 
 > **Статус: ранний прототип, активная разработка (обновлено 30.12.2026).**
 > На PC-сборке розничный образ *The Getaway: Black Monday* (USA) загружается, показывает
@@ -419,6 +433,7 @@ src/
     translate.cpp          статический рекомпилятор R5900 → AArch64 и кэш блоков
   hw/
     dmac.cpp, vif.cpp, gif.cpp, gs.cpp, ipu.cpp   модели DMA, VIF, GIF, GS, IPU
+    ipu_tables.hpp           таблицы VLC IPU (PS2 Web Recomp / Play!, BSD-2-Clause)
   loader/
     elf.h/.cpp             загрузчик ELF32
     iso.h/.cpp             загрузчик ISO9660/UDF/raw 2352 с логированием
@@ -436,7 +451,9 @@ tests/
   diag_getaway.cpp         диагностический harness для отладки реальных образов
 docs/design.md             описание архитектуры и решений
 TASK_STATE.md              рабочее состояние и план дальнейших шагов
-THIRD_PARTY_LICENSES.md    сторонние материалы (шрифт, libnx)
+README.upstream.md         основа проекта PS2 Web Recomp и заимствования
+THIRD_PARTY_LICENSES.md    сторонние лицензии (PS2 Web Recomp, Play!, шрифт, libnx)
+third_party/               тексты лицензий и уведомлений сторонних проектов
 ```
 
 ---
@@ -445,6 +462,9 @@ THIRD_PARTY_LICENSES.md    сторонние материалы (шрифт, li
 
 Код Manta распространяется по лицензии **EUPL-1.2** (см. `LICENSE`).
 
+- Основа проекта и архитектурный ориентир — [PS2 Web Recomp](https://github.com/snuri00/ps2-web-recomp)
+  (Samir Nuri, MIT); таблицы VLC IPU — из эмулятора Play! (BSD-2-Clause). Подробности —
+  в [`README.upstream.md`](README.upstream.md) и [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
 - Идея и архитектурный ориентир — [Cachalote](https://github.com/Olmectron/cachalote)
   (Olmectron).
 - Документация по железу PS2 — [ps2tek](https://psi-rockin.github.io/ps2tek/)

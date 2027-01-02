@@ -7,15 +7,29 @@
 // macroblock, stays BUSY and resumes when more data arrives.
 #include "bus.h"
 #include "system.h"
+#include "ipu_tables.hpp"
 
 #include <algorithm>
 #include <cstdio>
 
 namespace {
 
+using namespace manta::ipu_tables;
+
 // ---------------------------------------------------------------------------------------------
-// Variable length code tables (ISO/IEC 13818-2 Annex B)
+// Video decoder tables
+//
+// The VLC tables are adapted from PS2 Web Recomp / Play! (see ipu_tables.hpp and
+// third_party/ps2-web-recomp/runtime/src/ipu/NOTICE).
 // ---------------------------------------------------------------------------------------------
+constexpr int kEscape = -1, kEob = -2;
+constexpr int kMbaStuffing = 34;
+enum MbFlag { kIntra = 1, kPattern = 2, kBackward = 4, kForward = 8, kQuant = 16 };
+constexpr u8 kNonLinearQ[32] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22,
+    24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 104, 112,
+};
+
 struct Code { u16 bits; u8 len; };
 
 // Direct lookup on the next Bits bits. len == 0 marks an invalid code.
@@ -33,164 +47,37 @@ struct Lut {
     }
 };
 
-constexpr int kEscape = -1, kEob = -2;
-
-// DCT coefficients: codes are grouped by run, each group listing levels 1, 2, 3...
-// Value encoding in the LUT: run * 64 + level.
-constexpr u8 kLevelsPerRun[2][32] = {
-    {40, 18, 5, 4, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
-    {40, 18, 5, 4, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
-};
-
-constexpr Code kDctB14[111] = {
-    {0x03,2},{0x04,4},{0x05,5},{0x06,7},{0x26,8},{0x21,8},{0x0a,10},{0x1d,12},
-    {0x18,12},{0x13,12},{0x10,12},{0x1a,13},{0x19,13},{0x18,13},{0x17,13},{0x1f,14},
-    {0x1e,14},{0x1d,14},{0x1c,14},{0x1b,14},{0x1a,14},{0x19,14},{0x18,14},{0x17,14},
-    {0x16,14},{0x15,14},{0x14,14},{0x13,14},{0x12,14},{0x11,14},{0x10,14},{0x18,15},
-    {0x17,15},{0x16,15},{0x15,15},{0x14,15},{0x13,15},{0x12,15},{0x11,15},{0x10,15},
-    {0x03,3},{0x06,6},{0x25,8},{0x0c,10},{0x1b,12},{0x16,13},{0x15,13},{0x1f,15},{0x1e,15},
-    {0x1d,15},{0x1c,15},{0x1b,15},{0x1a,15},{0x19,15},{0x13,16},{0x12,16},{0x11,16},{0x10,16},
-    {0x05,4},{0x04,7},{0x0b,10},{0x14,12},{0x14,13},
-    {0x07,5},{0x24,8},{0x1c,12},{0x13,13},
-    {0x06,5},{0x0f,10},{0x12,12},
-    {0x07,6},{0x09,10},{0x12,13},
-    {0x05,6},{0x1e,12},{0x14,16},
-    {0x04,6},{0x15,12},
-    {0x07,7},{0x11,12},
-    {0x05,7},{0x11,13},
-    {0x27,8},{0x10,13},
-    {0x23,8},{0x1a,16},
-    {0x22,8},{0x19,16},
-    {0x20,8},{0x18,16},
-    {0x0e,10},{0x17,16},
-    {0x0d,10},{0x16,16},
-    {0x08,10},{0x15,16},
-    {0x1f,12},{0x1a,12},{0x19,12},{0x17,12},{0x16,12},
-    {0x1f,13},{0x1e,13},{0x1d,13},{0x1c,13},{0x1b,13},
-    {0x1f,16},{0x1e,16},{0x1d,16},{0x1c,16},{0x1b,16},
-};
-
-constexpr Code kDctB15[111] = {
-    {0x02,2},{0x06,3},{0x07,4},{0x1c,5},{0x1d,5},{0x05,6},{0x04,6},{0x7b,7},
-    {0x7c,7},{0x23,8},{0x22,8},{0xfa,8},{0xfb,8},{0xfe,8},{0xff,8},{0x1f,14},
-    {0x1e,14},{0x1d,14},{0x1c,14},{0x1b,14},{0x1a,14},{0x19,14},{0x18,14},{0x17,14},
-    {0x16,14},{0x15,14},{0x14,14},{0x13,14},{0x12,14},{0x11,14},{0x10,14},{0x18,15},
-    {0x17,15},{0x16,15},{0x15,15},{0x14,15},{0x13,15},{0x12,15},{0x11,15},{0x10,15},
-    {0x02,3},{0x06,5},{0x79,7},{0x27,8},{0x20,8},{0x16,13},{0x15,13},{0x1f,15},{0x1e,15},
-    {0x1d,15},{0x1c,15},{0x1b,15},{0x1a,15},{0x19,15},{0x13,16},{0x12,16},{0x11,16},{0x10,16},
-    {0x05,5},{0x07,7},{0xfc,8},{0x0c,10},{0x14,13},
-    {0x07,5},{0x26,8},{0x1c,12},{0x13,13},
-    {0x06,6},{0xfd,8},{0x12,12},
-    {0x07,6},{0x04,9},{0x12,13},
-    {0x06,7},{0x1e,12},{0x14,16},
-    {0x04,7},{0x15,12},
-    {0x05,7},{0x11,12},
-    {0x78,7},{0x11,13},
-    {0x7a,7},{0x10,13},
-    {0x21,8},{0x1a,16},
-    {0x25,8},{0x19,16},
-    {0x24,8},{0x18,16},
-    {0x05,9},{0x17,16},
-    {0x07,9},{0x16,16},
-    {0x0d,10},{0x15,16},
-    {0x1f,12},{0x1a,12},{0x19,12},{0x17,12},{0x16,12},
-    {0x1f,13},{0x1e,13},{0x1d,13},{0x1c,13},{0x1b,13},
-    {0x1f,16},{0x1e,16},{0x1d,16},{0x1c,16},{0x1b,16},
-};
-
-constexpr Code kDcLuma[12] = {
-    {0x4,3},{0x0,2},{0x1,2},{0x5,3},{0x6,3},{0xe,4},{0x1e,5},{0x3e,6},{0x7e,7},{0xfe,8},{0x1fe,9},{0x1ff,9},
-};
-constexpr Code kDcChroma[12] = {
-    {0x0,2},{0x1,2},{0x2,2},{0x6,3},{0xe,4},{0x1e,5},{0x3e,6},{0x7e,7},{0xfe,8},{0x1fe,9},{0x3fe,10},{0x3ff,10},
-};
-
-constexpr Code kCbp[64] = {
-    {0x01,9},{0x0b,5},{0x09,5},{0x0d,6},{0x0d,4},{0x17,7},{0x13,7},{0x1f,8},
-    {0x0c,4},{0x16,7},{0x12,7},{0x1e,8},{0x13,5},{0x1b,8},{0x17,8},{0x13,8},
-    {0x0b,4},{0x15,7},{0x11,7},{0x1d,8},{0x11,5},{0x19,8},{0x15,8},{0x11,8},
-    {0x0f,6},{0x0f,8},{0x0d,8},{0x03,9},{0x0f,5},{0x0b,8},{0x07,8},{0x07,9},
-    {0x0a,4},{0x14,7},{0x10,7},{0x1c,8},{0x0e,6},{0x0e,8},{0x0c,8},{0x02,9},
-    {0x10,5},{0x18,8},{0x14,8},{0x10,8},{0x0e,5},{0x0a,8},{0x06,8},{0x06,9},
-    {0x12,5},{0x1a,8},{0x16,8},{0x12,8},{0x0d,5},{0x09,8},{0x05,8},{0x05,9},
-    {0x0c,5},{0x08,8},{0x04,8},{0x04,9},{0x07,3},{0x0a,5},{0x08,5},{0x0c,6},
-};
-
-// Index 0..32 = increment 1..33; the IPU reports stuffing as 34 and escape as 35.
-constexpr Code kMbaInc[35] = {
-    {0x1,1},{0x3,3},{0x2,3},{0x3,4},{0x2,4},{0x3,5},{0x2,5},{0x7,7},{0x6,7},
-    {0xb,8},{0xa,8},{0x9,8},{0x8,8},{0x7,8},{0x6,8},
-    {0x17,10},{0x16,10},{0x15,10},{0x14,10},{0x13,10},{0x12,10},
-    {0x23,11},{0x22,11},{0x21,11},{0x20,11},{0x1f,11},{0x1e,11},{0x1d,11},{0x1c,11},{0x1b,11},
-    {0x1a,11},{0x19,11},{0x18,11},{0x0f,11},{0x08,11},
-};
-constexpr int kMbaStuffing = 34, kMbaEscape = 35;
-
-constexpr Code kMotion[17] = {
-    {0x1,1},{0x1,2},{0x1,3},{0x1,4},{0x3,6},{0x5,7},{0x4,7},{0x3,7},{0xb,9},{0xa,9},{0x9,9},
-    {0x11,10},{0x10,10},{0x0f,10},{0x0e,10},{0x0d,10},{0x0c,10},
-};
-
-enum MbFlag { kIntra = 1, kPattern = 2, kBackward = 4, kForward = 8, kQuant = 16 };
-struct MbType { Code c; u8 flags; };
-constexpr MbType kMbI[] = {{{1,1}, kIntra}, {{1,2}, kIntra | kQuant}};
-constexpr MbType kMbP[] = {
-    {{1,1}, kForward | kPattern}, {{1,2}, kPattern}, {{1,3}, kForward}, {{3,5}, kIntra},
-    {{2,5}, kQuant | kForward | kPattern}, {{1,5}, kQuant | kPattern}, {{1,6}, kQuant | kIntra},
-};
-constexpr MbType kMbB[] = {
-    {{2,2}, kForward | kBackward}, {{3,2}, kForward | kBackward | kPattern},
-    {{2,3}, kBackward}, {{3,3}, kBackward | kPattern}, {{2,4}, kForward}, {{3,4}, kForward | kPattern},
-    {{3,5}, kIntra}, {{2,5}, kQuant | kForward | kBackward | kPattern},
-    {{3,6}, kQuant | kForward | kPattern}, {{2,6}, kQuant | kBackward | kPattern}, {{1,6}, kQuant | kIntra},
-};
-constexpr MbType kMbD[] = {{{1,1}, kIntra}};
-
-constexpr u8 kZigzag[64] = {
-     0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
-    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
-};
-constexpr u8 kAltScan[64] = {
-     0,  8, 16, 24,  1,  9,  2, 10, 17, 25, 32, 40, 48, 56, 57, 49,
-    41, 33, 26, 18,  3, 11,  4, 12, 19, 27, 34, 42, 50, 58, 35, 43,
-    51, 59, 20, 28,  5, 13,  6, 14, 21, 29, 36, 44, 52, 60, 37, 45,
-    53, 61, 22, 30,  7, 15, 23, 31, 38, 46, 54, 62, 39, 47, 55, 63,
-};
-constexpr u8 kNonLinearQ[32] = {
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22,
-    24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 104, 112,
-};
-
 struct Tables {
     Lut<16> dct[2];
     Lut<10> dc[2];
     Lut<9> cbp;
     Lut<11> mba;
-    Lut<10> motion;
+    Lut<11> motion;
+    Lut<2> dmv;
     Lut<6> mb[4];
     s32 cosine[8][8];  // cosine[u][x] = c(u)/2 * cos((2x+1)u*pi/16), 12-bit fraction
 
     Tables() {
-        const Code* src[2] = {kDctB14, kDctB15};
-        for (int t = 0; t < 2; t++) {
-            int k = 0;
-            for (int run = 0; run < 32; run++)
-                for (int level = 1; level <= kLevelsPerRun[t][run]; level++)
-                    dct[t].add(src[t][k++], run * 64 + level);
-            dct[t].add({0x1, 6}, kEscape);
-        }
+        auto add_dct = [this](int t, const auto& src) {
+            for (const Dct& e : src) {
+                if (e.run == manta::ipu_tables::kEscape) dct[t].add({e.code, e.length}, kEscape);
+                else dct[t].add({e.code, e.length}, (int)e.run * 64 + e.level);
+            }
+        };
+        add_dct(0, kDctTable0);
+        add_dct(1, kDctTable1);
         dct[0].add({0x2, 2}, kEob);
         dct[1].add({0x6, 4}, kEob);
-        for (int i = 0; i < 12; i++) { dc[0].add(kDcLuma[i], i); dc[1].add(kDcChroma[i], i); }
-        for (int i = 0; i < 64; i++) cbp.add(kCbp[i], i);
-        for (int i = 0; i < 35; i++) mba.add(kMbaInc[i], i + 1);
-        for (int i = 0; i < 17; i++) motion.add(kMotion[i], i);
-        for (const auto& m : kMbI) mb[0].add(m.c, m.flags);
-        for (const auto& m : kMbP) mb[1].add(m.c, m.flags);
-        for (const auto& m : kMbB) mb[2].add(m.c, m.flags);
-        for (const auto& m : kMbD) mb[3].add(m.c, m.flags);
+        for (const Vlc& e : kDcSizeLuma) dc[0].add({e.code, e.length}, (int)e.value);
+        for (const Vlc& e : kDcSizeChroma) dc[1].add({e.code, e.length}, (int)e.value);
+        for (const Vlc& e : kCodedBlockPattern) cbp.add({e.code, e.length}, (int)e.value);
+        for (const Vlc& e : kMbAddressIncrement) mba.add({e.code, e.length}, (int)(e.value & 0xFFFFu));
+        for (const Vlc& e : kMbTypeI) mb[0].add({e.code, e.length}, (int)(e.value & 0xFFFFu));
+        for (const Vlc& e : kMbTypeP) mb[1].add({e.code, e.length}, (int)(e.value & 0xFFFFu));
+        for (const Vlc& e : kMbTypeB) mb[2].add({e.code, e.length}, (int)(e.value & 0xFFFFu));
+        mb[3].add({0x1, 1}, 1);  // D-picture macroblocks are intra; Play! has no separate table
+        for (const Vlc& e : kMotionCode) motion.add({e.code, e.length}, (int)(s16)(u16)e.value);
+        for (const Vlc& e : kDmVector) dmv.add({e.code, e.length}, (int)(s16)(u16)e.value);
 
         // cos(k*pi/16)/2 * 4096 for k = 0..8; the u = 0 row carries the extra 1/sqrt(2).
         static const s32 kHalfCos[9] = {2048, 2009, 1892, 1703, 1448, 1138, 784, 400, 0};
@@ -380,7 +267,7 @@ private:
 
     void block(bool intra, int comp, s16 out[64]) {
         const bool mpeg1 = (ipu.ctrl & (1u << 23)) != 0;
-        const u8* scan = (ipu.ctrl & (1u << 20)) ? kAltScan : kZigzag;
+        const u8* scan = (ipu.ctrl & (1u << 20)) ? kAlternate : kZigzag;
         const u8* matrix = intra ? ipu.iq : ipu.niq;
         s32 c[64] = {};
         int i = 0;
@@ -549,11 +436,8 @@ private:
                 if (value && p == 2) value |= 0x80;
                 break;
             }
-            case 2:
-                value = vlc(t.motion);
-                if (value && get(1)) value = -value;
-                break;
-            case 3: value = get(1) ? (get(1) ? -1 : 1) : 0; break;
+            case 2: value = vlc(t.motion); break;
+            case 3: value = vlc(t.dmv); break;
         }
         if (starved) return rollback();
         const u32 len = (u32)(ipu.pos - start);
