@@ -117,9 +117,15 @@ static inline u32 fp_to_bits(f32 f) { u32 b; memcpy(&b, &f, 4); return b; }
 
 // Interpreter: execute the instruction at c.pc (updates c.pc, branch state, c.stop).
 void ee_step(EeCpu& c);
+// Execute up to `count` instructions; stops early on c.stop and returns instructions executed.
+u32 ee_run(EeCpu& c, u32 count);
+// Opcode-mix diagnostic (enabled by MANTA_OPMIX=1): counts executed instructions by
+// opcode/function and prints + resets the counters when called.
+void ee_opmix_dump();
 // Optional ring buffer of the most recent interpreter PCs (crash diagnostics).
 // Recording is off by default; meta packs (thread << 8) | in_irq.
 void ee_pc_hist_enable(bool on);
+bool ee_pc_hist_active();
 int ee_pc_hist_get(u32* pcs, u32* meta, int max);  // oldest first, returns count
 // Execute one already-fetched instruction at address `cur`, with full PC/delay-slot rules.
 void ee_exec(EeCpu& c, u32 insn, u32 cur);
@@ -144,6 +150,8 @@ void ee_jit_reset();
 // Run translated blocks from c.pc for at most `budget` guest instructions (or until a stop).
 // Only executes code on AArch64 hosts; no-op elsewhere.
 void ee_jit_run(EeCpu& c, u32 budget);
+// Diagnostics (MANTA_JIT_PROF=1): print hot block PCs and slow-path counts.
+void ee_jit_prof_dump();
 // Block chaining helper called from generated code: looks up `pc` in the block cache
 // (never compiles), charges `cost` to the slice budget, and returns the block entry or null.
 extern "C" void* ee_jit_next(EeCpu* c, u32 pc, u32 cost);

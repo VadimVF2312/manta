@@ -11,8 +11,11 @@ import subprocess
 import sys
 import tempfile
 
-from unicorn import *
-from unicorn.arm64_const import *
+try:
+    from unicorn import *
+    from unicorn.arm64_const import *
+except ImportError:  # allow importing CASES without Unicorn (tests/jit_x64_parity.py)
+    pass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)

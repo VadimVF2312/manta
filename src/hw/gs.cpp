@@ -6,9 +6,13 @@
 // pixel format and read back in another.
 #include "../system.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -341,6 +345,70 @@ void cap_flush() {
         if (n) std::fwrite(g_cap_pix.data(), 4, n, g_cap);
     }
     g_cap_pix.clear();
+}
+}  // namespace
+
+// Optional profiler (MANTA_GS_PROF=1): host time and pixel counts per kind of primitive,
+// printed at exit.
+namespace {
+struct GsProfEntry { u64 calls = 0, ns = 0, pixels = 0; };
+struct GsProf {
+    bool on = false;
+    std::map<std::string, GsProfEntry> by_kind;
+    GsProf() { const char* e = std::getenv("MANTA_GS_PROF"); on = e && e[0] == '1'; }
+    ~GsProf() {
+        if (!on) return;
+        std::vector<std::pair<std::string, GsProfEntry>> v(by_kind.begin(), by_kind.end());
+        std::sort(v.begin(), v.end(), [](const auto& l, const auto& r) { return l.second.ns > r.second.ns; });
+        u64 total = 0;
+        for (auto& e : v) total += e.second.ns;
+        std::fprintf(stderr, "[gsprof] total %.1f ms\n", (double)total / 1e6);
+        for (size_t i = 0; i < v.size() && i < 40; i++) {
+            const GsProfEntry& e = v[i].second;
+            std::fprintf(stderr, "[gsprof] %9.1f ms %5.1f%% calls=%-8llu px=%-11llu %6.1f ns/px  %s\n",
+                         (double)e.ns / 1e6, total ? 100.0 * (double)e.ns / (double)total : 0.0,
+                         (unsigned long long)e.calls, (unsigned long long)e.pixels,
+                         e.pixels ? (double)e.ns / (double)e.pixels : 0.0, v[i].first.c_str());
+        }
+    }
+} g_gs_prof;
+
+struct GsProfScope {
+    std::string key;
+    u64 pixels = 0;
+    std::chrono::steady_clock::time_point t0;
+    bool on;
+    GsProfScope() : on(g_gs_prof.on) { if (on) t0 = std::chrono::steady_clock::now(); }
+    ~GsProfScope() {
+        if (!on) return;
+        GsProfEntry& e = g_gs_prof.by_kind[key];
+        e.calls++;
+        e.pixels += pixels;
+        e.ns += (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    }
+};
+
+std::string gs_prof_key(const System& s, const char* shape) {
+    const Gs& g = s.gs;
+    const u32 attr = s.gs_prim_attr(), ctx = (attr >> 9) & 1u;
+    const u64 t0 = g.tex0[ctx], test = g.test[ctx], frame = g.frame[ctx], zbuf = g.zbuf[ctx];
+    char b[256];
+    int n = std::snprintf(b, sizeof(b), "%s fb=%02x", shape, (u32)((frame >> 24) & 0x3Fu));
+    if (frame >> 32) n += std::snprintf(b + n, sizeof(b) - n, " msk=%08x", (u32)(frame >> 32));
+    if (attr & 0x08u) n += std::snprintf(b + n, sizeof(b) - n, " gouraud");
+    if (attr & 0x10u)
+        n += std::snprintf(b + n, sizeof(b) - n, " tex=%02x/%x %s tfx%u tcc%u tex1=%03x clamp=%u/%u", (u32)((t0 >> 20) & 0x3Fu),
+                           (u32)((t0 >> 51) & 0xFu), (attr & 0x100u) ? "uv" : "stq", (u32)((t0 >> 35) & 3u),
+                           (u32)((t0 >> 34) & 1u), (u32)(g.tex1[ctx] & 0x1FFu), (u32)(g.clamp[ctx] & 3u),
+                           (u32)((g.clamp[ctx] >> 2) & 3u));
+    if (attr & 0x20u) n += std::snprintf(b + n, sizeof(b) - n, " fog");
+    if (attr & 0x40u) n += std::snprintf(b + n, sizeof(b) - n, " abe=%02x", (u32)(g.alpha[ctx] & 0xFFu));
+    if (test & 1u) n += std::snprintf(b + n, sizeof(b) - n, " atst%u/%u", (u32)((test >> 1) & 7u), (u32)((test >> 12) & 3u));
+    if (test & (1u << 14)) n += std::snprintf(b + n, sizeof(b) - n, " date");
+    if (test & (1u << 16))
+        n += std::snprintf(b + n, sizeof(b) - n, " z%u%s/%x", (u32)((test >> 17) & 3u), (zbuf & (1ull << 32)) ? "ro" : "rw",
+                           (u32)((zbuf >> 24) & 0xFu));
+    return b;
 }
 }  // namespace
 
@@ -1549,6 +1617,12 @@ void raster_triangle(System& s, const Gs::Vertex& a, const Gs::Vertex& b0, const
 
 void System::gs_draw_triangle(const Gs::Vertex& a, const Gs::Vertex& b, const Gs::Vertex& c) {
     gs_prims++;
+    GsProfScope prof;
+    if (prof.on) {
+        prof.key = gs_prof_key(*this, "tri");
+        const s64 ar = (s64)(b.x - a.x) * (c.y - a.y) - (s64)(b.y - a.y) * (c.x - a.x);
+        prof.pixels = (u64)(ar < 0 ? -ar : ar) / 512u;  // before scissoring
+    }
     raster_triangle(*this, a, b, c);
 }
 
@@ -1560,6 +1634,12 @@ void System::gs_draw_sprite(const Gs::Vertex& a, const Gs::Vertex& b) {
     const int maxx = std::min(sc.x1, ceil4(std::max(a.x, b.x)) - 1);
     const int miny = std::max(sc.y0, ceil4(std::min(a.y, b.y)));
     const int maxy = std::min(sc.y1, ceil4(std::max(a.y, b.y)) - 1);
+
+    GsProfScope prof;
+    if (prof.on) {
+        prof.key = gs_prof_key(*this, "sprite");
+        if (maxx >= minx && maxy >= miny) prof.pixels = (u64)(maxx - minx + 1) * (u64)(maxy - miny + 1);
+    }
 
     // Colour, Z, fog and Q are flat and come from the second vertex.
     Pipeline pipe(*this);
@@ -1939,7 +2019,18 @@ void System::gs_write_reg(u32 idx, u64 data) {
         }
         case 0x54: {  // HWREG: image data
             g.hwreg = data;
-            if (g.trxdir == 0 && g.trx_active) trx_feed_qword(*this, data);
+            if (g.trxdir == 0 && g.trx_active) {
+                if (g_gs_prof.on) {
+                    GsProfScope prof;
+                    char k[32];
+                    std::snprintf(k, sizeof(k), "upload psm=%02x", (u32)((g.bitbltbuf >> 56) & 0x3Fu));
+                    prof.key = k;
+                    prof.pixels = 64u / std::max(1u, trx_dest_surface(g).fmt->bits);
+                    trx_feed_qword(*this, data);
+                } else {
+                    trx_feed_qword(*this, data);
+                }
+            }
             break;
         }
         case 0x60: {  // SIGNAL

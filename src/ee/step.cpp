@@ -2,8 +2,13 @@
 // the static translator must produce the same architectural state as this code.
 #include "cpu.h"
 #include "../system.h"
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
 
 namespace {
 
@@ -562,6 +567,8 @@ void ee_pc_hist_enable(bool on) {
     g_pc_hist_count = 0;
 }
 
+bool ee_pc_hist_active() { return g_pc_hist_on; }
+
 int ee_pc_hist_get(u32* pcs, u32* meta, int max) {
     if (!pcs || max <= 0) return 0;
     const u32 n = g_pc_hist_count < (u32)kPcHistSize ? g_pc_hist_count : (u32)kPcHistSize;
@@ -575,6 +582,180 @@ int ee_pc_hist_get(u32* pcs, u32* meta, int max) {
     return out;
 }
 
+static bool opmix_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("MANTA_OPMIX");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+static u64 g_opmix[64];
+static u64 g_opmix_fn[64];
+static u64 g_opmix_cop1[2048];
+static u64 g_opmix_cop2[64];
+static u64 g_opmix_mmi[64];
+static u64 g_hot_pc_cnt[1 << 16];
+static u32 g_hot_pc_addr[1 << 16];
+static u32 g_hot_pc_insn[1 << 16];
+static void opmix_note(u32 insn, u32 cur) {
+    u32 op = EE_OP(insn);
+    g_opmix[op]++;
+    if (op == 0x00) g_opmix_fn[EE_FN(insn)]++;
+    else if (op == 0x11) g_opmix_cop1[(EE_RS(insn) << 6) | EE_FN(insn)]++;
+    else if (op == 0x12) g_opmix_cop2[EE_FN(insn) & 63]++;
+    else if (op == 0x1C) g_opmix_mmi[EE_RS(insn)]++;
+    u32 h = ((cur >> 2) * 2654435761u) >> 16;
+    if (g_hot_pc_cnt[h] == 0) { g_hot_pc_addr[h] = cur; g_hot_pc_insn[h] = insn; }
+    g_hot_pc_cnt[h]++;
+}
+
+// Sampling time profiler by guest PC (`MANTA_PROF_PC=1`): every 256 interpreter steps the
+// host TSC delta is charged to the previous sampled PC. Dumped together with the opcode mix.
+static bool profpc_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("MANTA_PROF_PC");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+static inline u64 profpc_tsc() {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    return __rdtsc();
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    return __builtin_ia32_rdtsc();
+#else
+    return (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+}
+static u64 g_profpc_cycles[1 << 16];
+static u32 g_profpc_addr[1 << 16];
+static u64 g_profpc_op[64];
+static u64 g_profpc_fn[64];
+static u32 g_profpc_last_pc = 0;
+static u32 g_profpc_last_op = 0, g_profpc_last_fn = 0;
+static u64 g_profpc_last_tsc = 0;
+static u32 g_profpc_countdown = 0;
+static u64 g_profpc_total = 0;
+static inline void profpc_sample(u32 cur, u32 insn) {
+    if (g_profpc_countdown == 0) {
+        u64 t = profpc_tsc();
+        if (g_profpc_last_tsc) {
+            u64 dt = t - g_profpc_last_tsc;
+            u32 h = ((g_profpc_last_pc >> 2) * 2654435761u) >> 16;
+            if (g_profpc_cycles[h] == 0) g_profpc_addr[h] = g_profpc_last_pc;
+            g_profpc_cycles[h] += dt;
+            g_profpc_op[g_profpc_last_op & 63] += dt;
+            if (g_profpc_last_op == 0x00) g_profpc_fn[g_profpc_last_fn & 63] += dt;
+            g_profpc_total += dt;
+        }
+        g_profpc_last_tsc = t;
+        g_profpc_last_pc = cur;
+        g_profpc_last_op = EE_OP(insn);
+        g_profpc_last_fn = EE_FN(insn);
+        g_profpc_countdown = 255;
+    } else {
+        g_profpc_countdown--;
+    }
+}
+void ee_opmix_dump() {
+    ee_jit_prof_dump();
+    if (!opmix_enabled() && !profpc_enabled()) return;
+    static const char* kOp[0x40] = {
+        "SP", "REGIMM", "J", "JAL", "BEQ", "BNE", "BLEZ", "BGTZ", "ADDI", "ADDIU", "SLTI", "SLTIU",
+        "ANDI", "ORI", "XORI", "LUI", "COP0", "COP1", "COP2", "?13", "BEQL", "BNEL", "BLEZL", "BGTZL",
+        "DADDI", "DADDIU", "LDL", "LDR", "MMI", "?1D", "LQ", "SQ", "LB", "LH", "LWL", "LW", "LBU", "LHU",
+        "LWR", "LWU", "SB", "SH", "SWL", "SW", "SDL", "SDR", "SWR", "CACHE", "?30", "LWC1", "?32", "PREF",
+        "?34", "?35", "LQC2", "LD", "?38", "SWC1", "?3A", "?3B", "?3C", "?3D", "SQC2", "SD"};
+    if (opmix_enabled()) {
+    std::fprintf(stderr, "[opmix] opcodes:");
+    for (int i = 0; i < 64; i++)
+        if (g_opmix[i]) std::fprintf(stderr, " %s=%llu", kOp[i], (unsigned long long)g_opmix[i]);
+    std::fprintf(stderr, "\n[opmix] SPECIAL:");
+    for (int i = 0; i < 64; i++)
+        if (g_opmix_fn[i]) std::fprintf(stderr, " %02x=%llu", i, (unsigned long long)g_opmix_fn[i]);
+    std::fprintf(stderr, "\n[opmix] COP1:");
+    for (int i = 0; i < 2048; i++)
+        if (g_opmix_cop1[i]) std::fprintf(stderr, " %03x=%llu", i, (unsigned long long)g_opmix_cop1[i]);
+    std::fprintf(stderr, "\n[opmix] COP2(fn/rs):");
+    for (int i = 0; i < 64; i++)
+        if (g_opmix_cop2[i]) std::fprintf(stderr, " %02x=%llu", i, (unsigned long long)g_opmix_cop2[i]);
+    std::fprintf(stderr, "\n[opmix] MMI(rs):");
+    for (int i = 0; i < 64; i++)
+        if (g_opmix_mmi[i]) std::fprintf(stderr, " %02x=%llu", i, (unsigned long long)g_opmix_mmi[i]);
+    std::fprintf(stderr, "\n[opmix] hot PCs:");
+    for (int n = 0; n < 16; n++) {
+        u64 best = 0; u32 bi = 0;
+        for (u32 i = 0; i < (1u << 16); i++)
+            if (g_hot_pc_cnt[i] > best) { best = g_hot_pc_cnt[i]; bi = i; }
+        if (!best) break;
+        std::fprintf(stderr, " %08x:%08x=%llu", g_hot_pc_addr[bi], g_hot_pc_insn[bi], (unsigned long long)best);
+        g_hot_pc_cnt[bi] = 0;
+    }
+    std::fprintf(stderr, "\n[opmix] mem: slow_rd(ram=%llu scr=%llu vu=%llu bios=%llu io=%llu) slow_wr(ram=%llu scr=%llu vu=%llu io=%llu) slow128(rd=%llu wr=%llu)\n",
+                 (unsigned long long)g_diag_slow_rd_ram, (unsigned long long)g_diag_slow_rd_scratch,
+                 (unsigned long long)g_diag_slow_rd_vu, (unsigned long long)g_diag_slow_rd_bios,
+                 (unsigned long long)g_diag_slow_rd_io, (unsigned long long)g_diag_slow_wr_ram,
+                 (unsigned long long)g_diag_slow_wr_scratch, (unsigned long long)g_diag_slow_wr_vu,
+                 (unsigned long long)g_diag_slow_wr_io, (unsigned long long)g_diag_slow128_rd,
+                 (unsigned long long)g_diag_slow128_wr);
+    std::fprintf(stderr, "[opmix] io_rd_pages:");
+    for (int i = 0; i < 256; i++)
+        if (g_diag_io_rd_pages[i]) std::fprintf(stderr, " %03x000=%u", i, g_diag_io_rd_pages[i]);
+    std::fprintf(stderr, "\n[opmix] io_wr_pages:");
+    for (int i = 0; i < 256; i++)
+        if (g_diag_io_wr_pages[i]) std::fprintf(stderr, " %03x000=%u", i, g_diag_io_wr_pages[i]);
+    std::fprintf(stderr, "\n");
+    }
+    if (profpc_enabled() && g_profpc_total) {
+        std::fprintf(stderr, "[profpc] total_cycles=%llu top:", (unsigned long long)g_profpc_total);
+        for (int n = 0; n < 16; n++) {
+            u64 best = 0; u32 bi = 0;
+            for (u32 i = 0; i < (1u << 16); i++)
+                if (g_profpc_cycles[i] > best) { best = g_profpc_cycles[i]; bi = i; }
+            if (!best) break;
+            std::fprintf(stderr, " %08x=%.1f%%", g_profpc_addr[bi],
+                         100.0 * (double)best / (double)g_profpc_total);
+            g_profpc_cycles[bi] = 0;
+        }
+        std::fprintf(stderr, "\n[profpc] by opcode:");
+        for (int n = 0; n < 10; n++) {
+            u64 best = 0; u32 bi = 0;
+            for (u32 i = 0; i < 64; i++)
+                if (g_profpc_op[i] > best) { best = g_profpc_op[i]; bi = i; }
+            if (!best) break;
+            std::fprintf(stderr, " %s=%.1f%%", kOp[bi], 100.0 * (double)best / (double)g_profpc_total);
+            g_profpc_op[bi] = 0;
+        }
+        std::fprintf(stderr, "\n[profpc] SPECIAL by fn:");
+        for (int n = 0; n < 10; n++) {
+            u64 best = 0; u32 bi = 0;
+            for (u32 i = 0; i < 64; i++)
+                if (g_profpc_fn[i] > best) { best = g_profpc_fn[i]; bi = i; }
+            if (!best) break;
+            std::fprintf(stderr, " %02x=%.1f%%", bi, 100.0 * (double)best / (double)g_profpc_total);
+            g_profpc_fn[bi] = 0;
+        }
+        std::fprintf(stderr, "\n");
+        memset(g_profpc_cycles, 0, sizeof(g_profpc_cycles));
+        memset(g_profpc_op, 0, sizeof(g_profpc_op));
+        memset(g_profpc_fn, 0, sizeof(g_profpc_fn));
+        g_profpc_total = 0;
+        g_profpc_last_tsc = 0;
+    }
+    memset(g_opmix, 0, sizeof(g_opmix));
+    memset(g_opmix_fn, 0, sizeof(g_opmix_fn));
+    memset(g_opmix_cop1, 0, sizeof(g_opmix_cop1));
+    memset(g_opmix_cop2, 0, sizeof(g_opmix_cop2));
+    memset(g_opmix_mmi, 0, sizeof(g_opmix_mmi));
+    memset(g_hot_pc_cnt, 0, sizeof(g_hot_pc_cnt));
+    g_diag_slow_rd_ram = g_diag_slow_rd_scratch = g_diag_slow_rd_vu = g_diag_slow_rd_bios = g_diag_slow_rd_io = 0;
+    g_diag_slow_wr_ram = g_diag_slow_wr_scratch = g_diag_slow_wr_vu = g_diag_slow_wr_io = 0;
+    g_diag_slow128_rd = g_diag_slow128_wr = 0;
+    memset(g_diag_io_rd_pages, 0, sizeof(g_diag_io_rd_pages));
+    memset(g_diag_io_wr_pages, 0, sizeof(g_diag_io_wr_pages));
+}
+
 void ee_step(EeCpu& c) {
     u32 cur = c.pc;
     g_dbg_pc = cur;
@@ -586,6 +767,8 @@ void ee_step(EeCpu& c) {
     }
     if (c.sys->pc_hook) c.sys->pc_hook(c, cur);
     u32 insn = c.sys->bus.read32(cur);
+    if (profpc_enabled()) profpc_sample(cur, insn);
+    if (opmix_enabled()) opmix_note(insn, cur);
     ee_exec(c, insn, cur);
 }
 

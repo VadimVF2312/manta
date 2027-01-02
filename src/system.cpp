@@ -7,12 +7,32 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
+
+// Optional built-in profiler (`MANTA_PROF=1`): accumulates nanoseconds spent in the
+// major parts of System::run_slice and prints cumulative shares every 1000 frames.
+bool manta_prof_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("MANTA_PROF");
+        return e && e[0] && e[0] != '0';
+    }();
+    return on;
+}
+inline u64 prof_ns() {
+    return (u64)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+u64 g_prof_pend = 0, g_prof_stop = 0, g_prof_ee = 0, g_prof_vblank = 0, g_prof_sched = 0, g_prof_irq = 0;
+u64 g_prof_idle = 0, g_prof_total = 0, g_prof_audio = 0, g_prof_pad = 0, g_prof_snd = 0;
+u64 g_prof_slices = 0, g_prof_last_frame = ~0ULL, g_prof_steps = 0;
+u64 g_prof_checkirq = 0, g_prof_checkirq_cnt = 0, g_prof_sl_full = 0, g_prof_sl_stop = 0, g_prof_sl_irq = 0;
 
 constexpr u32 kExitTrampoline = 0x0007FFE0u;  // li v1, 0x23 (ExitGuestThread); syscall
 constexpr u32 kIrqTrampoline = 0x0007FFF0u;   // li v1, 5 (ExceptionEpilogue); syscall
@@ -518,12 +538,22 @@ void System::gs_priv_write(u32 p, u32 v, int size) {
 
 void System::vblank() {
     gs.frame_count++;
+    const bool prof = manta_prof_on();
+    u64 t0 = prof ? prof_ns() : 0;
     pad_update_all();
+    u64 t1 = prof ? prof_ns() : 0;
     soundsys_vblank();
+    u64 t2 = prof ? prof_ns() : 0;
     audio_cycle_acc += vblank_period * 48000ull;
     const int audio_frames = (int)(audio_cycle_acc / 147456000ull);
     audio_cycle_acc %= 147456000ull;
     if (audio_frames > 0) audio::render(audio_frames);
+    if (prof) {
+        u64 t3 = prof_ns();
+        g_prof_pad += t1 - t0;
+        g_prof_snd += t2 - t1;
+        g_prof_audio += t3 - t2;
+    }
     gs.csr |= 0x08ull;  // VSINT flag
     intc_raise(2);      // VBLANK start
     intc_raise(3);      // VBLANK end
@@ -4117,18 +4147,27 @@ void System::idle_tick() {
 
 void System::run_slice() {
     if (exit_requested || halt_cpu) return;
+    const bool prof = manta_prof_on();
+    u64 t_start = prof ? prof_ns() : 0;
+    u64 t_p0 = t_start;
     fileio_process_pending();
     pfs_process_pending();
+    u64 t_p1 = prof ? prof_ns() : 0;
+    if (prof) g_prof_pend += t_p1 - t_p0;
     if (cpu.stop) {
         handle_stop();
+        if (prof) g_prof_stop += prof_ns() - t_p1;
         if (exit_requested || halt_cpu) return;
     }
 
     if (idle && !in_irq) {
+        u64 ti = prof ? prof_ns() : 0;
         idle_tick();
+        if (prof) g_prof_idle += prof_ns() - ti;
         if (in_irq) {
             // A handler was entered: run it on the current slice.
         } else {
+            if (prof) g_prof_total += prof_ns() - t_start;
             return;
         }
     }
@@ -4137,9 +4176,12 @@ void System::run_slice() {
     u32 budget = slice_budget ? slice_budget : 0x4000;
     slice_cur_budget = budget;
     c.slice_left = budget;
+    u64 te0 = prof ? prof_ns() : 0;
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-    if (ee_jit_ready() && !c.stop) {
+#if defined(__aarch64__) || defined(_M_ARM64) || ((defined(__x86_64__) || defined(_M_X64)) && !defined(MANTA_A64_EMITTER))
+    // The JIT cannot honour per-instruction debug hooks: fall back to the interpreter
+    // when a PC hook, a memory watchpoint or the PC history ring is active.
+    if (ee_jit_ready() && !c.stop && !pc_hook && !g_watch_budget && !ee_pc_hist_active()) {
         ee_jit_run(c, budget);
         // If the JIT could not translate the block (oversize block), fall back to the
         // interpreter for the remainder of this slice. The fallback must keep the same
@@ -4157,16 +4199,26 @@ void System::run_slice() {
                 }
             }
         }
+        if (prof) g_prof_steps += (u64)(budget - c.slice_left);
     } else
 #endif
     {
+        u32 n = 0;
+        bool hit_irq = false;
         for (u32 i = 0; i < budget && !c.stop; i++) {
             ee_step(c);
+            n++;
             if (c.slice_left) c.slice_left--;
             if (intc_delay && --intc_delay == 0 && !c.stop) {
+                u64 q0 = prof ? prof_ns() : 0;
                 check_irq(c);
-                if (in_irq) break;
+                if (prof) { g_prof_checkirq += prof_ns() - q0; g_prof_checkirq_cnt++; }
+                if (in_irq) { hit_irq = true; break; }
             }
+        }
+        if (prof) {
+            g_prof_steps += n;
+            if (hit_irq) g_prof_sl_irq++; else if (c.stop) g_prof_sl_stop++; else g_prof_sl_full++;
         }
     }
 
@@ -4174,20 +4226,26 @@ void System::run_slice() {
     slice_cur_budget = 0;
     c.slice_left = 0;
     insns_run += executed;
+    if (prof) g_prof_ee += prof_ns() - te0;
 
     if (c.stop) {
+        u64 ts0 = prof ? prof_ns() : 0;
         handle_stop();
+        if (prof) g_prof_stop += prof_ns() - ts0;
         if (exit_requested || halt_cpu) return;
     }
 
     // Time base: approximate bus cycles for timers and vblank generation.
     timers_tick(executed * 2);
     if (counter >= next_vblank) {
+        u64 tv0 = prof ? prof_ns() : 0;
         vblank();
+        if (prof) g_prof_vblank += prof_ns() - tv0;
         next_vblank = counter + vblank_period;
     }
 
     // Preempt at timeslice end if another thread of equal or higher priority is ready.
+    u64 tsched0 = prof ? prof_ns() : 0;
     if (!in_irq) {
         int ci = find_thread(current_thread);
         if (ci >= 0 && threads[(size_t)ci].status == kThRun) {
@@ -4202,7 +4260,35 @@ void System::run_slice() {
             if (other) schedule();
         }
     }
+    u64 tirq0 = prof ? prof_ns() : 0;
+    if (prof) g_prof_sched += tirq0 - tsched0;
     if (!exit_requested && !halt_cpu) check_irq(cpu);
+    if (prof) {
+        u64 t_end = prof_ns();
+        g_prof_irq += t_end - tirq0;
+        g_prof_total += t_end - t_start;
+        g_prof_slices++;
+        static const u64 prof_step = [] {
+            const char* e = std::getenv("MANTA_PROF_STEP");
+            u64 v = e ? std::strtoull(e, nullptr, 10) : 0;
+            return v ? v : 1000ull;
+        }();
+        if (gs.frame_count != g_prof_last_frame && (gs.frame_count % prof_step) == 0) {
+            g_prof_last_frame = gs.frame_count;
+            auto ms = [](u64 ns) { return (double)ns / 1e6; };
+            std::fprintf(stderr,
+                "[prof] frames=%llu slices=%llu steps=%llu total=%.1fms pend=%.0f stop=%.0f ee=%.0f (%.1f MIPS) vblank=%.0f (pad=%.0f snd=%.0f audio=%.0f) sched=%.0f irq=%.0f idle=%.0f\n",
+                (unsigned long long)gs.frame_count, (unsigned long long)g_prof_slices,
+                (unsigned long long)g_prof_steps, ms(g_prof_total), ms(g_prof_pend), ms(g_prof_stop), ms(g_prof_ee),
+                g_prof_ee ? (double)g_prof_steps / (double)g_prof_ee * 1e3 : 0.0, ms(g_prof_vblank),
+                ms(g_prof_pad), ms(g_prof_snd), ms(g_prof_audio), ms(g_prof_sched), ms(g_prof_irq), ms(g_prof_idle));
+            std::fprintf(stderr, "[prof2] checkirq=%.0fms cnt=%llu slices_full=%llu slices_stop=%llu slices_irq=%llu\n",
+                ms(g_prof_checkirq), (unsigned long long)g_prof_checkirq_cnt,
+                (unsigned long long)g_prof_sl_full, (unsigned long long)g_prof_sl_stop, (unsigned long long)g_prof_sl_irq);
+            std::fflush(stderr);
+            ee_opmix_dump();
+        }
+    }
 }
 
 void System::run_forever(u32 max_frames) {
@@ -5142,8 +5228,17 @@ void System::syscall(EeCpu& c) {
             set_gpr32(c, 2, v);
             break;
         }
-        case 0x64: case 0x68:  // FlushCache / iFlushCache
-            ee_jit_flush();
+        case 0x64: case 0x68:  // FlushCache / iFlushCache(operation)
+            // Modes (ps2sdk kernel.h): 0 = WRITEBACK_DCACHE, 1 = INVALIDATE_DCACHE,
+            // 2 = INVALIDATE_ICACHE, 3 = INVALIDATE_CACHE (both). The EE D-cache is not
+            // modeled (guest stores land directly in RAM), so data-cache operations cannot
+            // change the instruction stream. Only the modes that invalidate the I-cache (2, 3)
+            // may expose newly written code (overlays, self-modifying code) and must drop
+            // translated blocks.
+            // Games call FlushCache(0) extremely often (every DMA/IOP hand-off), so flushing
+            // the whole JIT cache on those calls thrashed it (hundreds of thousands of
+            // blocks recompiled per second).
+            if (a0 & 2u) ee_jit_flush();
             break;
         case 0x66:  // CpuConfig
             set_gpr32(c, 2, 0);

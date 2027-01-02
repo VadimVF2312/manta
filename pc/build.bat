@@ -7,7 +7,7 @@ cd /d "%~dp0\.."
 set MODE=%~1
 if "%MODE%"=="" set MODE=msvc
 
-set CORE=src\ee\step.cpp src\ee\mmi.cpp src\ee\cop2.cpp src\ee\translate.cpp src\bus.cpp src\system.cpp src\audio.cpp src\vu.cpp src\hw\dmac.cpp src\hw\vif.cpp src\hw\gif.cpp src\hw\ipu.cpp src\hw\gs.cpp src\loader\elf.cpp src\loader\iso.cpp
+set CORE=src\ee\step.cpp src\ee\mmi.cpp src\ee\cop2.cpp src\ee\translate.cpp src\ee\translate_x64.cpp src\bus.cpp src\system.cpp src\audio.cpp src\vu.cpp src\hw\dmac.cpp src\hw\vif.cpp src\hw\gif.cpp src\hw\ipu.cpp src\hw\gs.cpp src\loader\elf.cpp src\loader\iso.cpp
 set SRC=pc\main.cpp pc\window.cpp pc\gl_renderer.cpp pc\launcher.cpp pc\gamepad.cpp pc\audio_out.cpp %CORE%
 set GUISRC=pc\winmain.cpp pc\main.cpp pc\window.cpp pc\gl_renderer.cpp pc\launcher.cpp pc\gamepad.cpp pc\audio_out.cpp %CORE%
 set AUTOSRC=pc\autotest.cpp %CORE%

@@ -16,6 +16,11 @@
 #include "../system.h"
 #include "../a64.h"
 
+// This emitter targets AArch64 (Switch / ARM hosts). On x86-64 hosts the native backend
+// in translate_x64.cpp is built instead; define MANTA_A64_EMITTER to build the AArch64
+// emitter on an x86-64 host for tests (tests/jit_parity.py under Unicorn).
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(MANTA_A64_EMITTER)
+
 using namespace a64;
 
 namespace {
@@ -886,3 +891,7 @@ extern "C" bool ee_jit_lookup(u32 pc, u32* off) {
 }
 extern "C" u32 ee_jit_issued_count() { return g_issued; }
 extern "C" u32 ee_jit_cache_reclaims() { return g_jit.resets; }
+
+void ee_jit_prof_dump() {}
+
+#endif  // AArch64 / MANTA_A64_EMITTER

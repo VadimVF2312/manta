@@ -27,15 +27,40 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 // ---------------------------------------------------------------------------------------------
-// Platform hooks. The PC build is interpreted on x86-64 (and has no JIT memory allocator).
+// Platform hooks. On x86-64 Windows the native recompiler gets an executable code buffer.
 // ---------------------------------------------------------------------------------------------
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+static u8* g_pc_jit = nullptr;
+extern "C" bool manta_jit_alloc(u32 size, u8** rw, u8** rx) {
+    if (g_pc_jit) return false;
+    void* p = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!p) return false;
+    g_pc_jit = (u8*)p;
+    *rw = g_pc_jit;
+    *rx = g_pc_jit;
+    return true;
+}
+extern "C" void manta_jit_publish(u32 offset, u32 size) { (void)offset; (void)size; }
+extern "C" void manta_jit_writable(bool writable) { (void)writable; }
+#else
 extern "C" bool manta_jit_alloc(u32 size, u8** rw, u8** rx) {
     (void)size; (void)rw; (void)rx;
     return false;
 }
 extern "C" void manta_jit_publish(u32 offset, u32 size) { (void)offset; (void)size; }
 extern "C" void manta_jit_writable(bool writable) { (void)writable; }
+#endif
 
 namespace {
 

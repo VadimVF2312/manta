@@ -30,7 +30,29 @@
 #include <unordered_set>
 #include <vector>
 
-#if defined(__aarch64__) && !defined(_WIN32)
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+// Windows x86-64: give the headless tester a real executable JIT buffer so the native
+// recompiler path can be exercised.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static u8* g_autotest_jit = nullptr;
+extern "C" bool manta_jit_alloc(u32 size, u8** rw, u8** rx) {
+    if (g_autotest_jit) return false;
+    void* p = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!p) return false;
+    g_autotest_jit = (u8*)p;
+    *rw = g_autotest_jit;
+    *rx = g_autotest_jit;
+    return true;
+}
+extern "C" void manta_jit_publish(u32, u32) {}
+extern "C" void manta_jit_writable(bool) {}
+#elif (defined(__aarch64__) || defined(__x86_64__)) && !defined(_WIN32)
 // AArch64 Linux host: give the headless tester a real executable JIT buffer so the
 // static recompiler path (the one the Switch uses) can be exercised natively/under QEMU.
 #include <sys/mman.h>
@@ -995,7 +1017,7 @@ int main(int argc, char** argv) {
             g_watch_budget = 2000000;
         }
     }
-    ee_pc_hist_enable(true);
+    ee_pc_hist_enable(false);
     Runner run(sys, opt);
     run.setup_watches();
 
@@ -1110,6 +1132,7 @@ int main(int argc, char** argv) {
         if (v >= 1 && v <= 256) jit_mb = (u32)v;
     }
     const bool jit_ready = ee_jit_init(jit_mb << 20);
+    ee_pc_hist_enable(!jit_ready);
     if (!opt.quiet) {
         std::printf("manta_autotest: jit=%s (%u MB)\n", jit_ready ? "on" : "off", jit_mb);
         std::fflush(stdout);

@@ -36,6 +36,7 @@ void System::io_write(u32, u32, int) {}
 void System::io_write128(u32, u64, u64) {}
 void vu_exec_micro(System&, int, u32, u32) {}
 void ee_jit_cop_branch_stub() {}
+void System::check_irq(EeCpu&) {}
 
 #if defined(_WIN32) || defined(__CYGWIN__) || defined(__MSYS__)
 #define MANTA_WINDOWS 1
@@ -123,9 +124,11 @@ int main(int argc, char** argv) {
     const char* path = argv[1];
     u32 base = 0x00100000u, end_pc = 0, status = 0, epc = 0, erreepc = 0, fcr31 = 0, vpu = 0;
     u64 max_steps = 200000;
+    bool native_mode = false;
     for (int i = 2; i < argc; i++) {
         auto next = [&]() -> u32 { return (i + 1 < argc) ? (u32)strtoul(argv[++i], nullptr, 0) : 0; };
-        if (!strcmp(argv[i], "--status")) status = next();
+        if (!strcmp(argv[i], "--native")) native_mode = true;
+        else if (!strcmp(argv[i], "--status")) status = next();
         else if (!strcmp(argv[i], "--epc")) epc = next();
         else if (!strcmp(argv[i], "--erreepc")) erreepc = next();
         else if (!strcmp(argv[i], "--fcr31")) fcr31 = next();
@@ -170,6 +173,7 @@ int main(int argc, char** argv) {
     c.pc = base;
 
     memcpy(sys->bus.ram + base, prog.data(), prog.size());
+    std::vector<u8> ram0(sys->bus.ram, sys->bus.ram + kRamSize);
 
     State init_state;
     capture(c, init_state);
@@ -219,6 +223,53 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Native execution of the translated code (x86-64 host only). Restore the initial
+    // CPU/RAM state, then run block by block with a one-block slice budget so the
+    // harness observes every transition, and capture the final state for comparison.
+    State native_state, chain_state;
+    memset(&native_state, 0, sizeof(native_state));
+    memset(&chain_state, 0, sizeof(chain_state));
+    bool native_ok = native_mode && ok;
+    bool chain_ok = false;
+    std::string native_err, chain_err;
+    u64 native_blocks = 0, chain_blocks = 0;
+    u64 native_hash = 0, chain_hash = 0;
+    auto reset_to_init = [&]() {
+        memcpy(sys->bus.ram, ram0.data(), kRamSize);
+        memcpy(c.gpr, init_state.gpr, sizeof(c.gpr));
+        memcpy(c.lo, init_state.lo, sizeof(c.lo));
+        memcpy(c.hi, init_state.hi, sizeof(c.hi));
+        c.sa = init_state.sa; c.pc = init_state.pc;
+        c.stop = init_state.stop; c.stop_pc = init_state.stop_pc;
+        memcpy(c.cop0, init_state.cop0, sizeof(c.cop0));
+        c.fcr31 = init_state.fcr31; c.vu0.vpu_stat = init_state.vpu;
+        sys->intc_delay = 0; sys->in_irq = false; sys->idle = false;
+    };
+    auto run_native = [&](bool chain, State& out, bool& nok, std::string& nerr,
+                          u64& nblocks, u64& nhash) {
+        reset_to_init();
+        nok = true; nerr.clear(); nblocks = 0;
+        c.slice_left = chain ? 0x40000000u : 1u;
+        while (c.pc != end_pc) {
+            if (c.stop) { nok = false; nerr = "native stop"; break; }
+            if (nblocks >= max_steps) { nok = false; nerr = "native max blocks"; break; }
+            if (!chain) c.slice_left = 1;
+            else if (c.slice_left < 0x10000u) c.slice_left = 0x40000000u;
+            u8* entry = ee_jit_test_translate(&c, c.pc);
+            if (!entry) { nok = false; nerr = "native translate failed"; break; }
+            ((void (*)(EeCpu*))entry)(&c);
+            nblocks++;
+        }
+        capture(c, out);
+        nhash = fnv1a(sys->bus.ram + base + 0x1000, 0x2000);
+    };
+    if (native_mode && ok) {
+        // Pass 1: one-block slice budget (the harness observes every transition).
+        run_native(false, native_state, native_ok, native_err, native_blocks, native_hash);
+        // Pass 2: large slice budget, so blocks chain directly through the epilogue.
+        run_native(true, chain_state, chain_ok, chain_err, chain_blocks, chain_hash);
+    }
+
     u64 data_hash = fnv1a(sys->bus.ram + base + 0x1000, 0x2000);
 
     printf("{\"ok\":%s,\"err\":\"%s\",\"steps\":%llu,\"base\":%u,\"end\":%u,\"entries\":[",
@@ -243,6 +294,14 @@ int main(int argc, char** argv) {
     print_state(init_state);
     printf(",\"final\":");
     print_state(final_state);
+    printf(",\"native_ok\":%s,\"native_err\":\"%s\",\"native_blocks\":%llu,\"native_data_hash\":\"%llu\",\"native\":",
+           native_ok ? "true" : "false", native_err.c_str(),
+           (unsigned long long)native_blocks, (unsigned long long)native_hash);
+    print_state(native_state);
+    printf(",\"chain_ok\":%s,\"chain_err\":\"%s\",\"chain_blocks\":%llu,\"chain_data_hash\":\"%llu\",\"chain\":",
+           chain_ok ? "true" : "false", chain_err.c_str(),
+           (unsigned long long)chain_blocks, (unsigned long long)chain_hash);
+    print_state(chain_state);
     printf("}\n");
     return ok ? 0 : 1;
 }

@@ -9,6 +9,13 @@ extern u32 g_dbg_pc, g_watch_lo, g_watch_hi;
 extern int g_watch_budget;
 void dbg_write_hook(u32 a, u64 v, int size, bool wide);
 
+// Profiling diagnostics (printed by ee_opmix_dump when MANTA_OPMIX=1).
+extern u64 g_diag_slow_rd_ram, g_diag_slow_rd_scratch, g_diag_slow_rd_vu, g_diag_slow_rd_bios, g_diag_slow_rd_io;
+extern u64 g_diag_slow_wr_ram, g_diag_slow_wr_scratch, g_diag_slow_wr_vu, g_diag_slow_wr_io;
+extern u64 g_diag_slow128_rd, g_diag_slow128_wr;
+extern u32 g_diag_io_rd_pages[256];  // (p - 0x10000000) >> 12, covers 1 MB of I/O
+extern u32 g_diag_io_wr_pages[256];
+
 // Segment map for the EE (physical 29-bit space):
 //   seg 0,8   cached RAM mirror        seg 2,A  uncached RAM mirror
 //   seg 3,B   uncached-accelerated     seg 7    scratchpad (0x70000000)
